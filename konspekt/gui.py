@@ -182,6 +182,21 @@ def page_size(key: str, spread: bool = False, size_mm=None) -> QPageSize:
     return QPageSize(QSizeF(w, h), QPageSize.Millimeter, "Тетрадный листок", QPageSize.ExactMatch)
 
 
+def spread_print_layout(printer: QPrinter, opts: sv.Options) -> QPageLayout:
+    """Restore the measured format if the Windows dialog applied an older preset."""
+    w, h = opts.fmt.size_mm
+    expected_w, expected_h = (297., 210.) if opts.a4_spread else (2*w, h)
+    layout = printer.pageLayout()
+    layout.setUnits(QPageLayout.Millimeter)
+    paper = layout.fullRect()
+    if not opts.a4_spread and (abs(paper.width() - expected_w) > 1 or abs(paper.height() - expected_h) > 1):
+        printer.setPageSize(page_size(opts.page, True, (w, h)))
+        printer.setPageOrientation(QPageLayout.Landscape)
+        layout = printer.pageLayout()
+        layout.setUnits(QPageLayout.Millimeter)
+    return layout
+
+
 def step_pixmap(n: int, state: str, size: int = 30) -> QPixmap:
     """Кружок с номером шага на полосе слева: пройденный — зелёный с галочкой."""
     ratio = 2
@@ -2386,10 +2401,10 @@ class MainWindow(QMainWindow):
             return
         images = [to_qimage(im) for im in r.images]
         if r.is_spread:  # линия сгиба только на экране, на печать не идёт
-            for qi in images:
+            for qi, fold in zip(images, r.fold_x_px):
                 p = QPainter(qi)
                 p.setPen(QPen(QColor(120, 130, 150), 1, Qt.DashLine))
-                p.drawLine(qi.width() // 2, 0, qi.width() // 2, qi.height())
+                p.drawLine(fold, 0, fold, qi.height())
                 p.end()
         self.pages.set_pages(images, r.dpi, r.is_spread)
         self._set_missing(r.missing)
@@ -2449,8 +2464,7 @@ class MainWindow(QMainWindow):
         if QPrintDialog(printer, self).exec() != QDialog.Accepted:
             return
         if opts.use_spread and opts.real_paper:
-            layout = printer.pageLayout()
-            layout.setUnits(QPageLayout.Millimeter)
+            layout = spread_print_layout(printer, opts)
             paper = layout.fullRect()
             w, h = opts.fmt.size_mm
             expected = (297., 210.) if opts.a4_spread else (2*w, h)

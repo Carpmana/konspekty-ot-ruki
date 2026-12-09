@@ -659,3 +659,19 @@ def test_delete_own_profile_needs_checkbox(app, tmp_path, monkeypatch):
     assert seen["disabled"] and seen["enabled"]
     assert "единственный" in seen["text"] and "Корзину" in seen["text"]
     w.close()
+
+
+
+def test_spread_print_layout_restores_measured_width(app):
+    from PySide6.QtGui import QPageLayout
+    from PySide6.QtPrintSupport import QPrinter
+
+    printer = QPrinter()
+    printer.setOutputFormat(QPrinter.PdfFormat)
+    printer.setPageSize(gui.page_size("notebook", True, (165, 203)))
+    printer.setPageOrientation(QPageLayout.Portrait)
+    opts = sv.Options(page="notebook", spread=True, real_paper=True, notebook_width_mm=160,
+                      notebook_height_mm=203)
+    paper = gui.spread_print_layout(printer, opts).fullRect()
+    assert paper.width() == pytest.approx(320, abs=1)
+    assert paper.height() == pytest.approx(203, abs=1)

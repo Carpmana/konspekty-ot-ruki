@@ -463,6 +463,8 @@ class Rendered:
     labels: list[str] = field(default_factory=list)  # подписи сторон листков (для разворота)
     blank: list[bool] = field(default_factory=list)  # сторона листка без текста: не печатается
 
+    fold_x_px: list[int] = field(default_factory=list)
+
     @property
     def is_spread(self) -> bool:
         return bool(self.labels)
@@ -638,7 +640,7 @@ def to_spreads(r: Rendered, real: int | None = None, nested: bool = False, feed:
     w, h = r.images[0].size
     real = len(r.images) if real is None else real
     sheets = len(r.images) // 4
-    sides, labels, blank = [], [], []
+    sides, labels, blank, folds = [], [], [], []
     capacity = notebook_pages // 4 or sheets
     plan = []
     for start in range(0, sheets, capacity):
@@ -655,13 +657,19 @@ def to_spreads(r: Rendered, real: int | None = None, nested: bool = False, feed:
             for col, num in enumerate(nums):
                 if num <= len(r.images) and (chosen is None or num in chosen):
                     side.paste(r.images[num - 1], (col * step, 0))
+            fold = step
             if feed:
+                dx = round(mm_to_px(feed.a4_origin_x_mm + feed.offset_x_mm, r.dpi))
+                dy = round(mm_to_px(feed.offset_y_mm, r.dpi))
                 if feed.flip_back and where == "внутри":
+                    fold = w
                     side = side.rotate(180)
                 canvas = Image.new("RGB", tuple(round(mm_to_px(v, r.dpi)) for v in (297, 210)), "white")
-                canvas.paste(side, tuple(round(mm_to_px(v, r.dpi)) for v in (feed.a4_origin_x_mm + feed.offset_x_mm, feed.offset_y_mm)))
+                canvas.paste(side, (dx, dy))
+                fold += dx
                 side = canvas
             sides.append(side)
+            folds.append(fold)
             empty = not visible.intersection(nums)
             shown = [str(x) if x in visible else "пусто" for x in nums]
             sheet_name = (f"Тетрадь {i // capacity + 1} · листок {i % capacity + 1}" if notebook_pages
@@ -670,7 +678,7 @@ def to_spreads(r: Rendered, real: int | None = None, nested: bool = False, feed:
                                                           else f"слева {shown[0]}, справа {shown[1]}"))
             blank.append(empty)
     W, H = r.size_mm
-    return Rendered(sides, r.missing, r.dpi, (297., 210.) if feed else (2 * W, H), labels, blank)
+    return Rendered(sides, r.missing, r.dpi, (297., 210.) if feed else (2 * W, H), labels, blank, folds)
 
 
 def export_pdf(text: str, prof: Profile, opts: Options, path: str | Path, dpi: int = EXPORT_DPI) -> Rendered:
