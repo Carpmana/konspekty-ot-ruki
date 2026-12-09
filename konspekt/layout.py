@@ -96,6 +96,7 @@ class Settings:
     smoothness: float = 0.5  # 0–1: насколько плавные контуры букв (0 — как в скане, с зерном ручки)
     weight: float = 1.0  # толщина линии: 1 — как на скане, 0.5 — вдвое тоньше, 2 — вдвое толще
     join_rate: float | None = None
+    spread_widths: tuple[float, float] | None = None  # слева и справа от сгиба
     solid_print: bool = False  # для принтера: чернила одним сплошным цветом, бумага белая (см. render)
 
     @property
@@ -392,7 +393,10 @@ class Typesetter:
         W, H = self.s.page_mm
         left = self.s.margin_left_mm + (2.0 if self.s.margin_line else 0.0)
         right = W - self.s.margin_right_mm
-        overflow = 2.5  # люди иногда немного заходят за край
+        widths = self.s.spread_widths
+        if widths:
+            right = left + widths[1]  # страница 1 справа
+        overflow = 0. if widths else 2.5  # люди иногда немного заходят за край
         # Насколько строка может начаться левее обычного: не заезжая на красное
         # поле, а без поля — не ближе 3 мм к краю листа (там принтер не печатает).
         if self.s.margin_line:
@@ -414,7 +418,7 @@ class Typesetter:
         done_words = 0
 
         def flush(align: str = "left") -> None:
-            nonlocal cur, cur_trace, line_idx, x
+            nonlocal cur, cur_trace, line_idx, x, right
             if cur:
                 page = pages[-1]
                 base_y = first_base + line_idx * pitch
@@ -433,6 +437,9 @@ class Typesetter:
                     shift += (right - left - used) / 2 - (cur[0][0] - left)
                 elif align == "right":
                     shift += right - used - (cur[0][0] - left) - left - abs(self.rng.normal(1.0, 0.8))
+
+                if widths:
+                    shift = min(max(shift, left - cur[0][0]), right - cur[-1][0] - cur[-1][1].width)
 
                 def at(X: float, dy: float) -> tuple[float, float]:
                     return X, base_y + slope * (X - left) + wobble(X) + dy
@@ -458,12 +465,19 @@ class Typesetter:
             x = left
             if line_idx >= lines_per_page:
                 pages.append(Page())
+                if widths:
+                    right = left + widths[len(pages) % 2]
                 line_idx = 0
             self.fatigue = 1.0 + 0.5 * line_idx / lines_per_page
 
         def place(plan: WordPlan, gap: float) -> None:
             nonlocal x
             px = x + (gap if cur else 0.0)
+            if widths and not cur and px + plan.width > right:
+                px = max(left, right - plan.width)
+                if px + plan.width > right + 0.001:
+                    word = plan.trace or ""
+                    raise ValueError(f"Фрагмент «{word[:40]}» шире строки. Разделите его или уменьшите размер почерка.")
             cur.append((px, plan))
             if plan.trace is not None:
                 cur_trace.words.append(plan.trace)

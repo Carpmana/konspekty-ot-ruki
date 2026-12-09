@@ -396,6 +396,12 @@ class Options:
     a4_feed: bool = False
     fold_adjust_mm: float = 0.0
 
+    notebook_width_mm: float = 170.0
+    notebook_height_mm: float = 205.0
+    red_line_mm: float = 20.0
+    # Непечатаемая область в ориентации задания: слева, сверху, справа, снизу.
+    printer_margins_mm: tuple = (4., 4., 4., 4.)
+
     @property
     def a4_spread(self):
         return self.use_spread and self.real_paper and self.a4_feed
@@ -406,7 +412,11 @@ class Options:
 
     @property
     def fmt(self) -> PageFormat:
-        return FORMAT_BY_KEY.get(self.page, FORMAT_BY_KEY["A4"])
+        fmt = FORMAT_BY_KEY.get(self.page, FORMAT_BY_KEY["A4"])
+        if self.page == "notebook" and self.real_paper:
+            return replace(fmt, size_mm=(self.notebook_width_mm, self.notebook_height_mm),
+                           outer_mm=self.red_line_mm)
+        return fmt
 
     @property
     def use_spread(self) -> bool:
@@ -501,6 +511,36 @@ def selected_pages(expression: str, count: int) -> set[int]:
     return pages
 
 
+def spread_text_area(opts: Options):
+    """Начало текста для каждой колонки и ширина каждой строки в миллиметрах."""
+    fmt = opts.fmt
+    w, h = fmt.size_mm
+    step = opts.second_start_mm if opts.a4_spread else w
+    canvas_w, canvas_h = (297., 210.) if opts.a4_spread else (2*w, h)
+    ml, mt, mr, mb = opts.printer_margins_mm
+    # Запас для выступающих штрихов и небольших вариаций начала строк.
+    xmin = ml + 3 - opts.offset_x_mm
+    xmax = canvas_w - mr - 3 - opts.offset_x_mm
+    ymin = mt - opts.offset_y_mm
+    ymax = canvas_h - mb - opts.offset_y_mm
+    if opts.flip_back:
+        xmin, xmax = max(xmin, step + w - xmax), min(xmax, step + w - xmin)
+        ymin, ymax = max(ymin, h - ymax), min(ymax, h - ymin)
+    starts, widths = [], []
+    for col, origin in enumerate((0., step)):
+        line_left = opts.margin_mode == "left" or (opts.margin_mode == "outer" and col == 0)
+        line_right = opts.margin_mode == "outer" and col == 1
+        left = max(fmt.outer_mm + 2 if line_left else fmt.inner_mm, xmin - origin)
+        right = min(w - (fmt.outer_mm + 2 if line_right else fmt.inner_mm), xmax - origin)
+        if col == 0:
+            right = min(right, step - fmt.inner_mm)
+        starts.append(left)
+        widths.append(right - left)
+    if min(widths) < 30 or min(h, ymax) - max(0, ymin) < 40:
+        raise ValueError("Слишком мало места для текста. Проверьте размеры листка и сдвиг принтера.")
+    return starts, tuple(widths), max(0., ymin), max(0., h - ymax)
+
+
 def render_text(text: str, prof: Profile, opts: Options, dpi: int = PREVIEW_DPI,
                 for_print: bool = False, page_range: str = "") -> Rendered:
     """Текст → картинки страниц. Вёрстка в миллиметрах, поэтому предпросмотр
@@ -512,12 +552,14 @@ def render_text(text: str, prof: Profile, opts: Options, dpi: int = PREVIEW_DPI,
     if not text.strip():
         return Rendered([], set(), dpi, f.size_mm)
     s = opts.settings(dpi)
-    if opts.a4_spread:
-        # Физический сгиб в 170 мм от края подачи. Драйвер адресует первые 297 мм.
-        start = opts.offset_x_mm
-        second = start + opts.second_start_mm
-        width = min(opts.second_start_mm, 297 - second, f.size_mm[0])
-        s = replace(s, page_size_mm=(width, f.size_mm[1]))
+    calibrated = opts.real_paper and opts.use_spread
+    if calibrated:
+        starts, widths, top, bottom = spread_text_area(opts)
+        base = s.margin_left_mm + (2. if s.margin_line else 0.)
+        # Верстаем один раз, затем ставим строку в измеренную область своей страницы.
+        s = replace(s, spread_widths=widths,
+                    margin_top_mm=max(s.margin_top_mm, top + 3),
+                    margin_bottom_mm=max(s.margin_bottom_mm, bottom + 5))
     layout = lay.typeset(text, prof, s)
     ink_only = for_print and opts.real_paper
     W = s.page_mm[0]
@@ -535,7 +577,12 @@ def render_text(text: str, prof: Profile, opts: Options, dpi: int = PREVIEW_DPI,
                 images.append(placeholder)
             continue
         ps = s
-        if opts.margin_mode == "outer" and i % 2 == 0:  # правая страница: поле справа
+        if calibrated:
+            col = 1 - i % 2
+            page = _mirror_page(page, starts[col] - base)
+            if col and opts.margin_mode == "outer":
+                ps = replace(s, margin_left_mm=W - f.outer_mm)
+        elif opts.margin_mode == "outer" and i % 2 == 0:  # правая страница: поле справа
             page = _mirror_page(page, f.inner_mm - (f.outer_mm + 2.0))
             ps = replace(s, margin_left_mm=W - f.outer_mm)
         if for_print:
@@ -594,19 +641,17 @@ def to_spreads(r: Rendered, real: int | None = None, nested: bool = False, feed:
         if not visible.intersection(outer + inner):
             continue
         for nums, where in ((outer, "снаружи"), (inner, "внутри")):
+            step = round(mm_to_px(feed.second_start_mm, r.dpi)) if feed else w
+            side = Image.new("RGB", (step + w, h), "white")
+            for col, num in enumerate(nums):
+                if num <= len(r.images) and (chosen is None or num in chosen):
+                    side.paste(r.images[num - 1], (col * step, 0))
             if feed:
-                px = lambda mm: round(mm_to_px(mm, r.dpi))
-                side = Image.new("RGB", (px(297), px(210)), "white")
-                dx, dy, step = px(feed.offset_x_mm), px(feed.offset_y_mm), px(feed.second_start_mm)
-            else:
-                side = Image.new("RGB", (2*w, h), "white")
-                dx, dy, step = 0, 0, w
-            rotate = feed and feed.flip_back and where == "внутри"
-            for col, num in enumerate(reversed(nums) if rotate else nums):
-                if num > len(r.images) or (chosen is not None and num not in chosen):
-                    continue
-                im = r.images[num - 1]
-                side.paste(im.rotate(180) if rotate else im, (dx + col*step, dy))
+                if feed.flip_back and where == "внутри":
+                    side = side.rotate(180)
+                canvas = Image.new("RGB", tuple(round(mm_to_px(v, r.dpi)) for v in (297, 210)), "white")
+                canvas.paste(side, tuple(round(mm_to_px(v, r.dpi)) for v in (feed.offset_x_mm, feed.offset_y_mm)))
+                side = canvas
             sides.append(side)
             empty = not visible.intersection(nums)
             shown = [str(x) if x in visible else "пусто" for x in nums]

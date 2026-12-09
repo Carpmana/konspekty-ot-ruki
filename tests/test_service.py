@@ -380,3 +380,39 @@ def test_print_range_keeps_booklet_positions():
     assert r.images[2].getpixel((0, 0)) == (255, 255, 255)
     with pytest.raises(ValueError):
         sv.selected_pages("5-17", 16)
+
+
+
+@pytest.mark.parametrize("flip,dx,fold", [(False, -14, -2), (True, 6, 3)])
+def test_measured_a4_spread_preserves_all_ink(profile, monkeypatch, flip, dx, fold):
+    import numpy as np
+
+    opts = sv.Options(page="notebook", real_paper=True, spread=True, a4_feed=True,
+                      notebook_width_mm=162, notebook_height_mm=200, red_line_mm=17,
+                      offset_x_mm=dx, offset_y_mm=-7, fold_adjust_mm=fold, flip_back=flip)
+    counts = []
+    compose = sv.to_spreads
+
+    def capture(rendered, *args):
+        counts.extend(np.count_nonzero(np.asarray(im)[:, :, 0] < 128) for im in rendered.images)
+        return compose(rendered, *args)
+
+    monkeypatch.setattr(sv, "to_spreads", capture)
+    rendered = sv.render_text(("Геология изучает строение Земли. " * 7 + "\n") * 12,
+                              profile, opts, dpi=55, for_print=True)
+    assert len(counts) >= 4 and all(counts[:3])
+    assert len(rendered.images) == len(counts) // 2
+    assert sum(counts) == sum(np.count_nonzero(np.asarray(im)[:, :, 0] < 128) for im in rendered.images)
+
+
+def test_measured_red_line_and_fold_are_independent():
+    opts = sv.Options(page="notebook", real_paper=True, spread=True, notebook_width_mm=164,
+                      notebook_height_mm=199, red_line_mm=18)
+    starts, widths, _, _ = sv.spread_text_area(opts)
+    assert starts[0] == 20 and starts[1] == 4
+    assert starts[1] + widths[1] == 164 - 20
+    opts.red_line_mm += 3
+    starts2, widths2, _, _ = sv.spread_text_area(opts)
+    assert starts2 == [23, 4]
+    assert widths2 == tuple(w - 3 for w in widths)
+    assert opts.second_start_mm == 164

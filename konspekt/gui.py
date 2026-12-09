@@ -170,15 +170,15 @@ def _plural(n: int, one: str, few: str, many: str) -> str:
     return few if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14 else many
 
 
-def page_size(key: str, spread: bool = False) -> QPageSize:
+def page_size(key: str, spread: bool = False, size_mm=None) -> QPageSize:
     if spread:  # развёрнутый двойной листок 340×205: в принтер узкой стороной, печать альбомная
-        w, h = sv.FORMAT_BY_KEY[key].size_mm
+        w, h = size_mm or sv.FORMAT_BY_KEY[key].size_mm
         return QPageSize(QSizeF(h, 2 * w), QPageSize.Millimeter, "Двойной листок", QPageSize.ExactMatch)
     if key == "A4":
         return QPageSize(QPageSize.A4)
     if key == "A5":
         return QPageSize(QPageSize.A5)
-    w, h = sv.FORMAT_BY_KEY[key].size_mm
+    w, h = size_mm or sv.FORMAT_BY_KEY[key].size_mm
     return QPageSize(QSizeF(w, h), QPageSize.Millimeter, "Тетрадный листок", QPageSize.ExactMatch)
 
 
@@ -1428,6 +1428,8 @@ class MainWindow(QMainWindow):
         self.black_print = QCheckBox("Сплошные чёрные чернила для печати и PDF")
         sl.addWidget(self.black_print)
         self.a4_feed = QCheckBox("Печатать разворот через формат A4")
+        self.a4_feed.setToolTip("Если драйвер принимает только A4, текст переносится внутри доступных 297 мм. "
+                                "Для печати по всей ширине отключите этот режим и выберите размер разворота в драйвере.")
         sl.addWidget(self.a4_feed)
         self.notebook_count = QComboBox()
         self.notebook_count.addItem("Страниц в тетради: по тексту", 0)
@@ -1438,12 +1440,26 @@ class MainWindow(QMainWindow):
         self.range_edit.setPlaceholderText("Страницы для печати: все")
         self.range_edit.setToolTip("Номера страниц конспекта, например 1, 3–5, 8")
         sl.addWidget(self.range_edit)
+        def measurement(label, low, high):
+            spin = QDoubleSpinBox()
+            spin.setRange(low, high)
+            spin.setDecimals(1)
+            spin.setSingleStep(.5)
+            spin.setPrefix(label + " ")
+            spin.setSuffix(" мм")
+            sl.addWidget(spin)
+            return spin
+
+        self.sheet_width = measurement("От края до сгиба", 130, 200)
+        self.sheet_height = measurement("Высота листка", 160, 250)
+        self.red_line = measurement("От края до красной линии", 5, 45)
+        self.red_line.setToolTip("Измерьте от наружного края страницы до центра красной линии.")
         self.fold_adjust = QDoubleSpinBox()
         self.fold_adjust.setRange(-30, 30)
         self.fold_adjust.setSingleStep(.5)
         self.fold_adjust.setPrefix("Вторая страница: ")
         self.fold_adjust.setSuffix(" мм")
-        self.fold_adjust.setToolTip("Поправка к расстоянию 170 мм между началами страниц")
+        self.fold_adjust.setToolTip("Дополнительная поправка принтера к измеренному расстоянию до сгиба")
         sl.addWidget(self.fold_adjust)
         offs = QHBoxLayout()
         self.off_x = QDoubleSpinBox()
@@ -1464,7 +1480,7 @@ class MainWindow(QMainWindow):
                               "Если строки легли не по клеткам, сдвиньте текст и напечатайте снова.")
         sl.addWidget(self.real_hint)
         self.spread_box = QCheckBox("Двойной листок целиком\n(2 страницы рядом, с оборотом)")
-        self.spread_box.setToolTip("Развёрнутый двойной листок 340×205 мм вставляется в принтер узкой стороной. "
+        self.spread_box.setToolTip("Развёрнутый двойной листок вставляется в принтер узкой стороной. "
                                    "Сначала печатаются страницы 4 и 1, потом листок переворачивают — 2 и 3.")
         sl.addWidget(self.spread_box)
         self.nested_box = QCheckBox("Листки вкладывать друг в друга\n(как тетрадь)")
@@ -1669,7 +1685,8 @@ class MainWindow(QMainWindow):
         self.text_edit.textChanged.connect(self._update_counter)
         self.page_box.currentIndexChanged.connect(self._format_changed)
         self.paper_box.currentIndexChanged.connect(self._lining_changed)
-        for signal in (self.real_paper.toggled, self.a4_feed.toggled, self.notebook_count.currentIndexChanged, self.fold_adjust.valueChanged,
+        for signal in (self.real_paper.toggled, self.a4_feed.toggled, self.notebook_count.currentIndexChanged, self.fold_adjust.valueChanged, self.sheet_width.valueChanged,
+                       self.sheet_height.valueChanged, self.red_line.valueChanged,
                        self.off_x.valueChanged, self.off_y.valueChanged, self.flip_back.toggled):
             signal.connect(self.schedule_preview)
         self.a4_feed.toggled.connect(self._update_print_mode)
@@ -1722,6 +1739,8 @@ class MainWindow(QMainWindow):
             w.setVisible(on)
         notebook = self.page_box.currentData() == "notebook"
         calibrated = on and notebook and self.spread_box.isChecked()
+        for field in (self.sheet_width, self.sheet_height, self.red_line):
+            field.setVisible(on and notebook)
         self.a4_feed.setVisible(calibrated)
         self.notebook_count.setVisible(notebook and self.spread_box.isChecked())
         self.fold_adjust.setVisible(calibrated and self.a4_feed.isChecked())
@@ -1809,6 +1828,9 @@ class MainWindow(QMainWindow):
         self.black_print.setChecked(q.value("black_print", True, type=bool))
         self.a4_feed.setChecked(q.value("a4_feed", True, type=bool))
         self.notebook_count.setCurrentIndex(max(0, self.notebook_count.findData(int(q.value("notebook_pages", 0)))))
+        self.sheet_width.setValue(float(q.value("notebook_width_mm", 170)))
+        self.sheet_height.setValue(float(q.value("notebook_height_mm", 205)))
+        self.red_line.setValue(float(q.value("red_line_mm", 20)))
         self.fold_adjust.setValue(float(q.value("fold_adjust_mm", 0)))
         self.smooth_slider.setValue(int(q.value("smooth10", 5)))
         self.weight_slider.setValue(int(q.value("weight10", 0)))
@@ -1852,6 +1874,9 @@ class MainWindow(QMainWindow):
         q.setValue("black_print", self.black_print.isChecked())
         q.setValue("a4_feed", self.a4_feed.isChecked())
         q.setValue("notebook_pages", self.notebook_count.currentData())
+        q.setValue("notebook_width_mm", self.sheet_width.value())
+        q.setValue("notebook_height_mm", self.sheet_height.value())
+        q.setValue("red_line_mm", self.red_line.value())
         q.setValue("fold_adjust_mm", self.fold_adjust.value())
         q.setValue("smooth10", self.smooth_slider.value())
         q.setValue("weight10", self.weight_slider.value())
@@ -1874,7 +1899,8 @@ class MainWindow(QMainWindow):
                           show_missing=self.show_missing.isChecked(), margins=self.margin_box.currentData(),
                           join_rate=self.join_percent.value()/100 if self.joins.isChecked() else 0.,
                           black_print=self.black_print.isChecked(), a4_feed=self.a4_feed.isChecked(),
-                          notebook_pages=self.notebook_count.currentData(), fold_adjust_mm=self.fold_adjust.value(),
+                          notebook_width_mm=self.sheet_width.value(), notebook_height_mm=self.sheet_height.value(),
+                          red_line_mm=self.red_line.value(), notebook_pages=self.notebook_count.currentData(), fold_adjust_mm=self.fold_adjust.value(),
                           real_paper=self.real_paper.isChecked(), offset_x_mm=self.off_x.value(),
                           offset_y_mm=self.off_y.value(), spread=self.spread_box.isChecked(),
                           nested=self.nested_box.isChecked(), tiredness=self.tired_slider.value() / 10,
@@ -2407,13 +2433,29 @@ class MainWindow(QMainWindow):
         opts = self.options()
         printer = QPrinter(QPrinter.HighResolution)
         orient = QPageLayout.Landscape if opts.use_spread else QPageLayout.Portrait
-        printer.setPageLayout(QPageLayout(QPageSize(QPageSize.A4) if opts.a4_spread else page_size(opts.page, opts.use_spread), orient,
+        printer.setPageLayout(QPageLayout(QPageSize(QPageSize.A4) if opts.a4_spread else page_size(opts.page, opts.use_spread, opts.fmt.size_mm), orient,
                                           printer.pageLayout().margins()))
         if opts.black_print and opts.real_paper:
             printer.setColorMode(QPrinter.GrayScale)
         printer.setFullPage(True)  # страница рисуется в реальном размере, без масштабирования
         if QPrintDialog(printer, self).exec() != QDialog.Accepted:
             return
+        if opts.use_spread and opts.real_paper:
+            layout = printer.pageLayout()
+            layout.setUnits(QPageLayout.Millimeter)
+            paper = layout.fullRect()
+            w, h = opts.fmt.size_mm
+            expected = (297., 210.) if opts.a4_spread else (2*w, h)
+            if abs(paper.width() - expected[0]) > 1 or abs(paper.height() - expected[1]) > 1:
+                QMessageBox.warning(self, APP_NAME,
+                                    f"Драйвер выбрал {paper.width():g} × {paper.height():g} мм. "
+                                    f"Для этой раскладки выберите {expected[0]:g} × {expected[1]:g} мм "
+                                    "в альбомной ориентации.")
+                return
+            m = layout.minimumMargins()
+            opts.printer_margins_mm = tuple(max(4., v) for v in (m.left(), m.top(), m.right(), m.bottom()))
+            printer.setFullPage(True)
+            printer.setDuplex(QPrinter.DuplexNone)
         self._run(sv.render_text, (self.text_edit.toPlainText(), self.profile, opts, sv.PRINT_DPI, True, self.range_edit.text().strip()),
                   lambda r: self._paint_to_printer(printer, r), "Подготовка страниц к печати…")
 
@@ -2513,7 +2555,7 @@ class MainWindow(QMainWindow):
                 continue
             steps.append(PrintStep(
                 head + "переверните листок",
-                "Напечатанной стороной {лицом}, оранжевым краем снова вперёд. Дайте чернилам высохнуть. "
+                "Положите листок напечатанной стороной {лицом}, отмеченным краем снова вперёд. Проверьте, что принтер будет печатать на чистой стороне. Дайте чернилам высохнуть. "
                 "Напечатается: " + r.labels[inner].split(": ", 1)[-1] + ".",
                 "flip", outer_img, "Печатать внутреннюю сторону", job([r.images[inner]]),
                 mini=small(r.images[inner])))
