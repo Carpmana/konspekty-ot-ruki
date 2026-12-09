@@ -394,6 +394,7 @@ class Options:
     notebook_pages: int = 0  # вместимость одной тетради, 0 — по тексту
     black_print: bool = True
     a4_feed: bool = False
+    a4_centered: bool = False
     fold_adjust_mm: float = 0.0
 
     notebook_width_mm: float = 170.0
@@ -409,6 +410,12 @@ class Options:
     @property
     def second_start_mm(self):
         return self.fmt.size_mm[0] + self.fold_adjust_mm
+
+    @property
+    def a4_origin_x_mm(self) -> float:
+        if self.a4_spread and self.a4_centered:
+            return (297.0 - 2 * self.fmt.size_mm[0]) / 2
+        return 0.0
 
     @property
     def fmt(self) -> PageFormat:
@@ -519,8 +526,10 @@ def spread_text_area(opts: Options):
     canvas_w, canvas_h = (297., 210.) if opts.a4_spread else (2*w, h)
     ml, mt, mr, mb = opts.printer_margins_mm
     # Запас для выступающих штрихов и небольших вариаций начала строк.
-    xmin = ml + 3 - opts.offset_x_mm
-    xmax = canvas_w - mr - 3 - opts.offset_x_mm
+    # Keep nominal line breaks unless the correction would move ink outside
+    # the printable area. Extra driver space must not lengthen the lines.
+    xmin = ml + 3 - opts.a4_origin_x_mm + max(0., -opts.offset_x_mm)
+    xmax = canvas_w - mr - 3 - opts.a4_origin_x_mm - max(0., opts.offset_x_mm)
     ymin = mt - opts.offset_y_mm
     ymax = canvas_h - mb - opts.offset_y_mm
     if opts.flip_back:
@@ -650,7 +659,7 @@ def to_spreads(r: Rendered, real: int | None = None, nested: bool = False, feed:
                 if feed.flip_back and where == "внутри":
                     side = side.rotate(180)
                 canvas = Image.new("RGB", tuple(round(mm_to_px(v, r.dpi)) for v in (297, 210)), "white")
-                canvas.paste(side, tuple(round(mm_to_px(v, r.dpi)) for v in (feed.offset_x_mm, feed.offset_y_mm)))
+                canvas.paste(side, tuple(round(mm_to_px(v, r.dpi)) for v in (feed.a4_origin_x_mm + feed.offset_x_mm, feed.offset_y_mm)))
                 side = canvas
             sides.append(side)
             empty = not visible.intersection(nums)

@@ -1431,6 +1431,10 @@ class MainWindow(QMainWindow):
         self.a4_feed.setToolTip("Если драйвер принимает только A4, текст переносится внутри доступных 297 мм. "
                                 "Для печати по всей ширине отключите этот режим и выберите размер разворота в драйвере.")
         sl.addWidget(self.a4_feed)
+        self.a4_centered = QCheckBox("Лист выровнен по центру формата A4")
+        self.a4_centered.setToolTip("Рассчитать положение разворота по его ширине. "
+                                    "Снимите галочку, если принтер совмещает край листка с краем A4.")
+        sl.addWidget(self.a4_centered)
         self.notebook_count = QComboBox()
         self.notebook_count.addItem("Страниц в тетради: по тексту", 0)
         for count in range(4, 385, 4):
@@ -1685,7 +1689,7 @@ class MainWindow(QMainWindow):
         self.text_edit.textChanged.connect(self._update_counter)
         self.page_box.currentIndexChanged.connect(self._format_changed)
         self.paper_box.currentIndexChanged.connect(self._lining_changed)
-        for signal in (self.real_paper.toggled, self.a4_feed.toggled, self.notebook_count.currentIndexChanged, self.fold_adjust.valueChanged, self.sheet_width.valueChanged,
+        for signal in (self.real_paper.toggled, self.a4_feed.toggled, self.a4_centered.toggled, self.notebook_count.currentIndexChanged, self.fold_adjust.valueChanged, self.sheet_width.valueChanged,
                        self.sheet_height.valueChanged, self.red_line.valueChanged,
                        self.off_x.valueChanged, self.off_y.valueChanged, self.flip_back.toggled):
             signal.connect(self.schedule_preview)
@@ -1743,6 +1747,7 @@ class MainWindow(QMainWindow):
             field.setVisible(on and notebook)
         self.a4_feed.setVisible(calibrated)
         self.notebook_count.setVisible(notebook and self.spread_box.isChecked())
+        self.a4_centered.setVisible(calibrated and self.a4_feed.isChecked())
         self.fold_adjust.setVisible(calibrated and self.a4_feed.isChecked())
         self.spread_box.setVisible(notebook)
         self.flip_back.setVisible(notebook and self.spread_box.isChecked())
@@ -1828,6 +1833,7 @@ class MainWindow(QMainWindow):
         self.black_print.setChecked(q.value("black_print", True, type=bool))
         self.a4_feed.setChecked(q.value("a4_feed", True, type=bool))
         self.notebook_count.setCurrentIndex(max(0, self.notebook_count.findData(int(q.value("notebook_pages", 0)))))
+        self.a4_centered.setChecked(q.value("a4_centered", True, type=bool))
         self.sheet_width.setValue(float(q.value("notebook_width_mm", 170)))
         self.sheet_height.setValue(float(q.value("notebook_height_mm", 205)))
         self.red_line.setValue(float(q.value("red_line_mm", 20)))
@@ -1872,6 +1878,7 @@ class MainWindow(QMainWindow):
         q.setValue("join_enabled", self.joins.isChecked())
         q.setValue("join_percent", self.join_percent.value())
         q.setValue("black_print", self.black_print.isChecked())
+        q.setValue("a4_centered", self.a4_centered.isChecked())
         q.setValue("a4_feed", self.a4_feed.isChecked())
         q.setValue("notebook_pages", self.notebook_count.currentData())
         q.setValue("notebook_width_mm", self.sheet_width.value())
@@ -1899,6 +1906,7 @@ class MainWindow(QMainWindow):
                           show_missing=self.show_missing.isChecked(), margins=self.margin_box.currentData(),
                           join_rate=self.join_percent.value()/100 if self.joins.isChecked() else 0.,
                           black_print=self.black_print.isChecked(), a4_feed=self.a4_feed.isChecked(),
+                          a4_centered=self.a4_centered.isChecked(),
                           notebook_width_mm=self.sheet_width.value(), notebook_height_mm=self.sheet_height.value(),
                           red_line_mm=self.red_line.value(), notebook_pages=self.notebook_count.currentData(), fold_adjust_mm=self.fold_adjust.value(),
                           real_paper=self.real_paper.isChecked(), offset_x_mm=self.off_x.value(),

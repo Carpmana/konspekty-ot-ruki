@@ -389,7 +389,8 @@ def test_measured_a4_spread_preserves_all_ink(profile, monkeypatch, flip, dx, fo
 
     opts = sv.Options(page="notebook", real_paper=True, spread=True, a4_feed=True,
                       notebook_width_mm=162, notebook_height_mm=200, red_line_mm=17,
-                      offset_x_mm=dx, offset_y_mm=-7, fold_adjust_mm=fold, flip_back=flip)
+                      offset_x_mm=dx, offset_y_mm=-7, fold_adjust_mm=fold, flip_back=flip,
+                      a4_centered=flip)
     counts = []
     compose = sv.to_spreads
 
@@ -416,3 +417,15 @@ def test_measured_red_line_and_fold_are_independent():
     assert starts2 == [23, 4]
     assert widths2 == tuple(w - 3 for w in widths)
     assert opts.second_start_mm == 164
+
+
+
+def test_centered_a4_origin_uses_sheet_width():
+    opts = sv.Options(page="notebook", real_paper=True, spread=True, a4_feed=True,
+                      a4_centered=True, notebook_width_mm=165, notebook_height_mm=203)
+    assert opts.a4_origin_x_mm == -16.5
+    starts, widths, _, _ = sv.spread_text_area(opts)
+    right_edge = opts.a4_origin_x_mm + 165 + starts[1] + widths[1]
+    assert right_edge <= 297 - 7
+    opts.a4_centered = False
+    assert opts.a4_origin_x_mm == 0
