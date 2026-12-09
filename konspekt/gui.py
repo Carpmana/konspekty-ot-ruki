@@ -1469,8 +1469,13 @@ class MainWindow(QMainWindow):
             sl.addWidget(spin)
             return spin
 
-        self.sheet_width = measurement("От края до сгиба", 130, 200)
-        self.sheet_height = measurement("Высота листка", 160, 250)
+        self.sheet_width = measurement("От края до сгиба", 125, 175)
+        self.sheet_width.setDecimals(2)
+        self.spread_length = measurement("Длина разворота", 250, 350)
+        self.spread_length.setToolTip("Полная длина раскрытого листка. Сгиб находится посередине.")
+        self.sheet_width.valueChanged.connect(lambda width: self.spread_length.setValue(2 * width))
+        self.spread_length.valueChanged.connect(lambda length: self.sheet_width.setValue(length / 2))
+        self.sheet_height = measurement("Высота листка", 170, 220)
         self.red_line = measurement("От края до красной линии", 5, 45)
         self.red_line.setToolTip("Измерьте от наружного края страницы до центра красной линии.")
         self.fold_adjust = QDoubleSpinBox()
@@ -1758,7 +1763,9 @@ class MainWindow(QMainWindow):
             w.setVisible(on)
         notebook = self.page_box.currentData() == "notebook"
         calibrated = on and notebook and self.spread_box.isChecked()
-        for field in (self.sheet_width, self.sheet_height, self.red_line):
+        self.sheet_width.setVisible(on and notebook and not calibrated)
+        self.spread_length.setVisible(calibrated)
+        for field in (self.sheet_height, self.red_line):
             field.setVisible(on and notebook)
         self.a4_feed.setVisible(calibrated)
         self.notebook_count.setVisible(notebook and self.spread_box.isChecked())
