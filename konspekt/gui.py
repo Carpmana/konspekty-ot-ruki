@@ -1434,6 +1434,25 @@ class MainWindow(QMainWindow):
         sl = QVBoxLayout(print_settings)
         sl.setContentsMargins(0, 0, 0, 0)
         sl.setSpacing(6)
+        self.print_format_box = QComboBox()
+        self.print_format_box.setAccessibleName("Формат бумаги")
+        for fmt in sv.FORMATS:
+            self.print_format_box.addItem(fmt.title, fmt.key)
+        self.print_format_box.setCurrentIndex(self.page_box.currentIndex())
+        self.print_format_box.currentIndexChanged.connect(self.page_box.setCurrentIndex)
+        self.page_box.currentIndexChanged.connect(self.print_format_box.setCurrentIndex)
+        sl.addWidget(QLabel("Формат бумаги"))
+        sl.addWidget(self.print_format_box)
+        self.spread_box = QCheckBox("Двойной тетрадный листок\n(2 страницы рядом, с оборотом)")
+        self.spread_box.setToolTip("Развёрнутый двойной листок вставляется в принтер узкой стороной. "
+                                   "Мастер покажет, как повторно подать бумагу для печати оборота.")
+        sl.addWidget(self.spread_box)
+        self.nested_box = QCheckBox("Листки вкладывать друг в друга\n(как тетрадь)")
+        self.nested_box.setToolTip("Включено: листок 1 внешний, в нём начало и конец конспекта, середина — "
+                                   "на самом внутреннем листке. Выключено: листки идут стопкой, "
+                                   "на листке 1 страницы 1–4, на листке 2 — 5–8.")
+        self.nested_box.setChecked(True)
+        sl.addWidget(self.nested_box)
         self.on_clean = QRadioButton("На чистый лист\n(клетка печатается)")
         self.real_paper = QRadioButton("На настоящий тетрадный листок\n(печатается только текст)")
         self.on_clean.setChecked(True)
@@ -1502,16 +1521,6 @@ class MainWindow(QMainWindow):
         self.real_hint = hint("Стрелки сдвигают начало печати на листе. "
                               "Если строки легли не по клеткам, сдвиньте текст и напечатайте снова.")
         sl.addWidget(self.real_hint)
-        self.spread_box = QCheckBox("Двойной листок целиком\n(2 страницы рядом, с оборотом)")
-        self.spread_box.setToolTip("Развёрнутый двойной листок вставляется в принтер узкой стороной. "
-                                   "Сначала печатаются страницы 4 и 1, потом листок переворачивают — 2 и 3.")
-        sl.addWidget(self.spread_box)
-        self.nested_box = QCheckBox("Листки вкладывать друг в друга\n(как тетрадь)")
-        self.nested_box.setToolTip("Включено: листок 1 внешний, в нём начало и конец конспекта, середина — "
-                                   "на самом внутреннем листке. Выключено: листки идут стопкой, "
-                                   "на листке 1 страницы 1–4, на листке 2 — 5–8.")
-        self.nested_box.setChecked(True)
-        sl.addWidget(self.nested_box)
         self.flip_back = QCheckBox("Оборот вверх ногами")
         self.flip_back.setToolTip("Включите, если на обороте текст вышел перевёрнутым: "
                                   "зависит от того, как принтер берёт листок.")

@@ -568,8 +568,12 @@ def render_text(text: str, prof: Profile, opts: Options, dpi: int = PREVIEW_DPI,
         starts, widths, top, bottom = spread_text_area(opts)
         base = s.margin_left_mm + (2. if s.margin_line else 0.)
         # Верстаем один раз, затем ставим строку в измеренную область своей страницы.
+        # Ограничение принтера относится к верхнему краю букв.
+        # Вёрстка сама прибавляет шаг строки к полю, чтобы получить базовую линию.
+        ascent = max(6.0, 1.5 * (s.x_height_mm or prof.params.x_height_mm))
+        min_top_margin = top + ascent - s.line_pitch_mm
         s = replace(s, spread_widths=widths,
-                    margin_top_mm=max(s.margin_top_mm, top + 3),
+                    margin_top_mm=max(s.margin_top_mm, min_top_margin),
                     margin_bottom_mm=max(s.margin_bottom_mm, bottom + 5))
     layout = lay.typeset(text, prof, s)
     ink_only = for_print and opts.real_paper

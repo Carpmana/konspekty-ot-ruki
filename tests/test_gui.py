@@ -383,7 +383,7 @@ def test_print_wizard_steps(app, window, profile, tmp_path):
     page.face_box.setCurrentIndex(1)
     assert "вверх" in page.text.text()
     page.stop()
-    assert not page.running and page.next_btn.text() == "Начать печать…"
+    assert not page.running and page.next_btn.text() == "Выбрать принтер…"
 
 
 def test_steps_and_plan(app, window):

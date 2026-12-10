@@ -336,6 +336,8 @@ class PrintPage(QWidget):
         sl.setContentsMargins(0, 12, 0, 0)
         sl.setSpacing(6)
         sl.addWidget(QLabel("Настройки печати", objectName="section"))
+        if settings is not None:
+            sl.addWidget(settings)
         self.batch_box = QComboBox()
         self.batch_box.addItems(["По одному листку",
                                  "Стопкой · обороты с первого листка",
@@ -358,8 +360,6 @@ class PrintPage(QWidget):
         self.refeed_box.setToolTip("Включите, если на вашем принтере лист можно перенести из выходного лотка в подающий как есть.")
         self.refeed_box.toggled.connect(lambda *_: self._show())
         sl.addWidget(self.refeed_box)
-        if settings is not None:
-            sl.addWidget(settings)
         sl.addStretch(1)
         self.settings_scroll = QScrollArea()
         self.settings_scroll.setFrameShape(QFrame.NoFrame)
@@ -468,7 +468,7 @@ class PrintPage(QWidget):
             self.title.setText("Нечего печатать")
             self.text.setText("Вставьте текст на шаге «Текст» — здесь появится план печати.")
             self.next_btn.setEnabled(False)
-            self.back_btn.setText("Назад")
+            self.back_btn.setText("К виду страниц")
             return
         self.next_btn.setEnabled(True)
         cur = self.index if self.running else -1
@@ -482,13 +482,14 @@ class PrintPage(QWidget):
             t1.setText(self._title(self.steps[i]))
             t2.setText(self._short(self.steps[i]))
         st = self.steps[self.index]
-        self.title.setText(self._title(st))
-        self.text.setText(self._text(st))
+        self.title.setText(self._title(st) if self.running else "Проверьте раскладку")
+        self.text.setText(self._text(st) if self.running else
+                          "Выберите формат и способ печати слева. Почерк выбирается на шаге «Текст», оформление — на шаге «Вид».")
         self.scene.show_step(st.scene, st.image, st.spread, st.stack)
         if not self.running:
-            self.next_btn.setText("Начать печать…")
+            self.next_btn.setText("Выбрать принтер…")
             self.next_btn.setIcon(icons.icon("printer", "#ffffff"))
-            self.back_btn.setText("Назад")
+            self.back_btn.setText("К виду страниц")
             return
         self.back_btn.setText("Остановить" if self.printed else "Отмена")
         self.next_btn.setText(st.button)
