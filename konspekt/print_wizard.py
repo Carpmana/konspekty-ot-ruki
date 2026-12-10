@@ -12,7 +12,7 @@ from typing import Callable
 from PySide6.QtCore import QEasingCurve, QPointF, QRectF, Qt, QTimer, QVariantAnimation, Signal
 from PySide6.QtGui import QColor, QFont, QIcon, QImage, QPainter, QPainterPath, QPen, QPixmap, QTransform
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QFrame, QHBoxLayout, QLabel, QMessageBox, QPushButton, QScrollArea, QVBoxLayout, QWidget,
+    QApplication, QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel, QMessageBox, QPushButton, QScrollArea, QVBoxLayout, QWidget,
 )
 
 from . import icons
@@ -45,6 +45,7 @@ class PrintScene(QWidget):
         self.image: QImage | None = None
         self.spread = True
         self.stack = False
+        self.refeed_as_output = False
         self.face_up = True
         self.t = 0.0
         self.anim = QVariantAnimation(self)
@@ -188,21 +189,22 @@ class PrintScene(QWidget):
         p.end()
 
     def _flip(self, p: QPainter, base: QRectF, t: float) -> None:
-        turn = self._ease((t - 0.25) / 0.36)
+        turn = 0.0 if self.refeed_as_output else self._ease((t - 0.25) / 0.36)
         feed = self._ease((t - 0.69) / 0.16)
         angle = math.pi * turn
         width = max(4.0, base.width() * abs(math.cos(angle)))
         lift = 14 * math.sin(angle)
         r = QRectF(base.center().x() - width / 2, base.top() - lift - 64 * feed,
                    width, base.height())
-        printed = (turn < 0.5) == self.face_up
+        printed = not self.face_up if self.refeed_as_output else (turn < 0.5) == self.face_up
         if self.stack:
             p.setPen(QPen(QColor("#98a6ad"), 1))
             p.setBrush(QColor("#edf1f2"))
             for depth in (9, 6, 3):
                 p.drawRect(r.translated(depth * math.sin(angle), depth))
         self._paper(p, r, self.image if printed else None, grid=not printed)
-        self._edge(p, r)
+        if not self.refeed_as_output:
+            self._edge(p, r)
 
         if width > 100:
             p.save()
@@ -223,7 +225,7 @@ class PrintScene(QWidget):
                 p.drawRoundedRect(QRectF(x - 7, r.center().y() - 17, 14, 34), 7, 7)
             p.restore()
         self._printer(p, base.center().x(), False)
-        if 0.22 <= t < 0.65:
+        if not self.refeed_as_output and 0.22 <= t < 0.65:
             p.save()
             p.setBrush(Qt.NoBrush)
             p.setPen(QPen(QColor(ACCENT), 3, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
@@ -235,7 +237,9 @@ class PrintScene(QWidget):
             p.drawPath(arrow)
             p.restore()
 
-        if t < 0.25:
+        if self.refeed_as_output:
+            caption = "Перенесите в лоток как вышло из принтера"
+        elif t < 0.25:
             caption = "Возьмите стопку за длинные края" if self.stack else "Возьмите листок за длинные края"
         elif t < 0.65:
             caption = "Переверните через длинный край"
@@ -350,6 +354,10 @@ class PrintPage(QWidget):
         self.face_box.currentIndexChanged.connect(lambda *_: self._show())
         face.addWidget(self.face_box)
         sl.addLayout(face)
+        self.refeed_box = QCheckBox("Вернуть бумагу в лоток без переворота")
+        self.refeed_box.setToolTip("Включите, если на вашем принтере лист можно перенести из выходного лотка в подающий как есть.")
+        self.refeed_box.toggled.connect(lambda *_: self._show())
+        sl.addWidget(self.refeed_box)
         if settings is not None:
             sl.addWidget(settings)
         sl.addStretch(1)
@@ -436,7 +444,16 @@ class PrintPage(QWidget):
         self._show()
 
     def _text(self, st: PrintStep) -> str:
-        return st.text.replace("{лицом}", "вниз" if self.face_up else "вверх")
+        direction = "вниз" if self.face_up else "вверх"
+        refeed = "Верните бумагу в лоток в том же положении, в каком она вышла из принтера."
+        if not self.refeed_box.isChecked():
+            refeed = f"Переверните через длинный край и верните бумагу в лоток текстом {direction}. Подайте тем же коротким краем."
+        return st.text.replace("{лицом}", direction).replace("{повторная подача}", refeed)
+
+    def _title(self, st: PrintStep) -> str:
+        if st.scene == "flip" and self.refeed_box.isChecked():
+            return "Верните бумагу в лоток"
+        return st.title
 
     def _short(self, st: PrintStep) -> str:
         """Подпись в плане — первая фраза описания."""
@@ -445,6 +462,7 @@ class PrintPage(QWidget):
 
     def _show(self) -> None:
         self.scene.face_up = self.face_up
+        self.scene.refeed_as_output = self.refeed_box.isChecked()
         self.back_btn.setVisible(not self.running or self.index < len(self.steps) - 1)
         if not self.steps:
             self.title.setText("Нечего печатать")
@@ -461,9 +479,10 @@ class PrintPage(QWidget):
                 w.style().unpolish(w)
                 w.style().polish(w)
             dot.setText("✓" if i < cur else str(i + 1))
+            t1.setText(self._title(self.steps[i]))
             t2.setText(self._short(self.steps[i]))
         st = self.steps[self.index]
-        self.title.setText(st.title)
+        self.title.setText(self._title(st))
         self.text.setText(self._text(st))
         self.scene.show_step(st.scene, st.image, st.spread, st.stack)
         if not self.running:

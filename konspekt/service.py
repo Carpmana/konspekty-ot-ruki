@@ -436,7 +436,7 @@ class Options:
     def settings(self, dpi: int) -> lay.Settings:
         f = self.fmt
         mode = self.margin_mode
-        top = lay.Settings.margin_top_mm
+        top = 0.0 if self.page == "notebook" else lay.Settings.margin_top_mm
         if self.paper == "lines":
             # Линейки рисуются от верхнего поля, а строки встают на клетку 5 мм:
             # подбираем поле так, чтобы первая строка легла ровно на линейку.

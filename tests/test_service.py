@@ -275,7 +275,8 @@ def test_spread_flip_back_rotates_inner_side(profile):
     import numpy as np
 
     text = "\n".join([TEXT] * 6)
-    base = dict(page="notebook", spread=True, real_paper=True, offset_y_mm=2.0)
+    base = dict(page="notebook", spread=True, real_paper=True, offset_y_mm=2.0,
+                printer_margins_mm=(4, 8, 4, 4))
     plain = sv.render_text(text, profile, sv.Options(**base), dpi=40, for_print=True)
     flipped = sv.render_text(text, profile, sv.Options(**base, flip_back=True), dpi=40, for_print=True)
     assert np.array_equal(np.asarray(plain.images[0]), np.asarray(flipped.images[0]))

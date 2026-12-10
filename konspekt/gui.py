@@ -1641,6 +1641,8 @@ class MainWindow(QMainWindow):
 
         # шаг 3: печать
         self.print_page = PrintPage(print_settings, self.qs.value("face_up", "true") in (True, "true"))
+        self.print_page.refeed_box.setChecked(self.qs.value("refeed_as_output", False, type=bool))
+        self.print_page.refeed_box.toggled.connect(lambda enabled: self.qs.setValue("refeed_as_output", enabled))
         self.print_page.batch_box.currentIndexChanged.connect(lambda *_: self._update_plan())
         self.print_page.start_requested.connect(self.print_pages)
         self.print_page.back_requested.connect(lambda: self.go_step(1))
@@ -2529,6 +2531,7 @@ class MainWindow(QMainWindow):
         if self.print_page.running:
             return
         r = getattr(self, "last_rendered", None)
+        self.print_page.refeed_box.setVisible(bool(r and r.is_spread))
         self.print_page.batch_box.setVisible(bool(r and r.is_spread and len(r.sheets()) > 1))
         if r is None or not r.images:
             self.print_page.set_plan([], False, "")
@@ -2611,7 +2614,7 @@ class MainWindow(QMainWindow):
                 label = r.labels[backs[0] - 1]
                 steps.append(PrintStep("Переверните стопку",
                                        "Дождитесь последнего листка. " + skip +
-                                       "Верните стопку в лоток текстом {лицом}. В принтер должен войти тот же короткий край. "
+                                       "{повторная подача} "
                                        f"Проверьте, какой листок принтер захватит первым: {label}.",
                                        "flip", small(r.images[backs[0] - 1]), "Печатать обороты",
                                        job([r.images[k] for k in backs]), mini=small(r.images[backs[0]]), stack=len(backs) > 1))
@@ -2637,7 +2640,7 @@ class MainWindow(QMainWindow):
                 continue
             steps.append(PrintStep(
                 head + "переверните листок",
-                "Дайте чернилам высохнуть. Верните листок в лоток текстом {лицом}. Подайте его тем же коротким краем. "
+                "{повторная подача} "
                 "Напечатается: " + r.labels[inner].split(": ", 1)[-1] + ".",
                 "flip", outer_img, "Печатать внутреннюю сторону", job([r.images[inner]]),
                 mini=small(r.images[inner])))
