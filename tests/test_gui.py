@@ -675,3 +675,74 @@ def test_spread_print_layout_restores_measured_width(app):
     paper = gui.spread_print_layout(printer, opts).fullRect()
     assert paper.width() == pytest.approx(320, abs=1)
     assert paper.height() == pytest.approx(203, abs=1)
+
+def test_batch_print_order(window, monkeypatch):
+    from types import SimpleNamespace
+    from PySide6.QtGui import QImage
+
+    images = [QImage(10, 10, QImage.Format_RGB32) for _ in range(6)]
+    rendered = SimpleNamespace(is_spread=True, images=images, labels=[
+        f"Листок {i // 2 + 1}, сторона" for i in range(6)
+    ], blank=[False, False, False, True, False, False], dpi=72,
+        sheets=lambda: [(0, 1), (2, None), (4, 5)])
+    jobs = []
+    monkeypatch.setattr(window, "_paint_images", lambda p, imgs, dpi: jobs.append(
+        [next(i for i, im in enumerate(images) if im is item) for item in imgs]))
+    for mode, expected in [(1, [1, 5]), (2, [5, 1])]:
+        window.print_page.batch_box.setCurrentIndex(mode)
+        steps = window.print_steps(object(), rendered)
+        assert [s.scene for s in steps] == ["insert", "flip", "fold"]
+        steps[0].action()
+        steps[1].action()
+        assert jobs[-2:] == [[0, 2, 4], expected]
+        assert "Листок 2" in steps[1].text
+
+
+def test_batch_pdf_passes_and_flip_button(window, tmp_path):
+    from PIL import Image
+    from PySide6.QtPrintSupport import QPrinter
+    import pymupdf
+
+    images = [Image.new("RGB", (80, 80), (30 * i, 0, 0)) for i in range(6)]
+    rendered = sv.Rendered(images, set(), 72, (80, 80),
+                           [f"Листок {1 + i // 2}, сторона" for i in range(6)],
+                           [True, False, False, False, False, False])
+    printer = QPrinter()
+    printer.setOutputFormat(QPrinter.PdfFormat)
+    printer.setFullPage(True)
+    page = window.print_page
+    page.batch_box.setCurrentIndex(2)
+    steps = window.print_steps(printer, rendered)
+    assert "Листок 1" in steps[1].text
+    for step, expected in zip(steps[:2], ([1, 2, 4], [5, 3])):
+        path = tmp_path / f"pass-{expected[0]}.pdf"
+        printer.setOutputFileName(str(path))
+        assert step.action()
+        with pymupdf.open(path) as doc:
+            assert len(doc) == len(expected)
+            for pdf_page, index in zip(doc, expected):
+                pixel = pdf_page.get_pixmap().pixel(10, 10)
+                assert abs(pixel[0] - 30 * index) <= 2
+    page.set_plan(steps, True)
+    page.printed = 1
+    page._advance()
+    page.back_btn.click()
+    assert not page.running
+
+
+def test_print_interrupted_between_pages(window, tmp_path, monkeypatch):
+    from PIL import Image
+    from PySide6.QtPrintSupport import QPrinter
+
+    class InterruptedPrinter(QPrinter):
+        def newPage(self):
+            return False
+
+    printer = InterruptedPrinter()
+    printer.setOutputFormat(QPrinter.PdfFormat)
+    printer.setOutputFileName(str(tmp_path / "interrupted.pdf"))
+    messages = []
+    monkeypatch.setattr(gui.QMessageBox, "warning", lambda *args: messages.append(args[-1]))
+    sheet = Image.new("RGB", (80, 80), "white")
+    assert not window._paint_images(printer, [sheet, sheet], 72)
+    assert messages and "прервал" in messages[0]

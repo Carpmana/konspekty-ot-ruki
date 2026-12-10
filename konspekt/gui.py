@@ -1434,7 +1434,6 @@ class MainWindow(QMainWindow):
         sl = QVBoxLayout(print_settings)
         sl.setContentsMargins(0, 0, 0, 0)
         sl.setSpacing(6)
-        sl.addWidget(QLabel("НАСТРОЙКИ ПЕЧАТИ", objectName="section"))
         self.on_clean = QRadioButton("На чистый лист\n(клетка печатается)")
         self.real_paper = QRadioButton("На настоящий тетрадный листок\n(печатается только текст)")
         self.on_clean.setChecked(True)
@@ -1642,6 +1641,7 @@ class MainWindow(QMainWindow):
 
         # шаг 3: печать
         self.print_page = PrintPage(print_settings, self.qs.value("face_up", "true") in (True, "true"))
+        self.print_page.batch_box.currentIndexChanged.connect(lambda *_: self._update_plan())
         self.print_page.start_requested.connect(self.print_pages)
         self.print_page.back_requested.connect(lambda: self.go_step(1))
         self.print_page.finished.connect(self._print_finished)
@@ -2457,6 +2457,9 @@ class MainWindow(QMainWindow):
 
     def print_pages(self):
         """Выбор принтера и начало печати по шагам (страница «Печать»)."""
+        if self.print_page.running:
+            self.go_step(2)
+            return
         if not self._need_profile() or not self.text_edit.toPlainText().strip():
             return
         self.go_step(2)
@@ -2484,7 +2487,9 @@ class MainWindow(QMainWindow):
             m = layout.minimumMargins()
             opts.printer_margins_mm = tuple(max(4., v) for v in (m.left(), m.top(), m.right(), m.bottom()))
             printer.setFullPage(True)
+        if opts.use_spread:
             printer.setDuplex(QPrinter.DuplexNone)
+            printer.setPageOrder(QPrinter.FirstPageFirst)
         self._run(sv.render_text, (self.text_edit.toPlainText(), self.profile, opts, sv.PRINT_DPI, True, self.range_edit.text().strip()),
                   lambda r: self._paint_to_printer(printer, r), "Подготовка страниц к печати…")
 
@@ -2508,7 +2513,7 @@ class MainWindow(QMainWindow):
             n = len(r.sheets())
             sides = len(r.images) - sum(r.blank) if r.blank else len(r.images)
             text = (f"{n} {_plural(n, 'двойной листок', 'двойных листка', 'двойных листков')} · "
-                    f"{sides} {_plural(sides, 'заход', 'захода', 'заходов')} в принтер")
+                    f"{sides} {_plural(sides, 'сторона', 'стороны', 'сторон')} к печати")
         else:
             n = len(r.images)
             text = f"{n} {_plural(n, 'страница', 'страницы', 'страниц')}"
@@ -2524,6 +2529,7 @@ class MainWindow(QMainWindow):
         if self.print_page.running:
             return
         r = getattr(self, "last_rendered", None)
+        self.print_page.batch_box.setVisible(bool(r and r.is_spread and len(r.sheets()) > 1))
         if r is None or not r.images:
             self.print_page.set_plan([], False, "")
             self.print_sub.setText("")
@@ -2565,6 +2571,53 @@ class MainWindow(QMainWindow):
         steps = []
         sheets = r.sheets()
         n = len(sheets)
+        if self.range_edit.text().strip():
+            done = "Верните отпечатанные листки в конспект на места выбранных страниц."
+        elif r.labels[0].startswith("Тетрадь "):
+            done = "Соберите каждую тетрадь отдельно. "
+            if self.nested_box.isChecked():
+                done += "Оставьте первый листок снаружи и вложите остальные по порядку."
+            else:
+                done += "Согните каждый листок отдельно и сложите листки по порядку."
+        elif n > 1 and self.nested_box.isChecked():
+            done = ("Листок 1 снаружи, в него вложите листок 2" + (", в него листок 3" if n > 2 else "")
+                    + (" и так далее" if n > 3 else "") + ". Сложите пополам — страницы пойдут по порядку.")
+        elif n > 1:
+            done = "Согните каждый листок отдельно. Соберите их по порядку, первым положите листок со страницей 1."
+        else:
+            done = "Страницы пойдут по порядку, как в тетради."
+        mode = self.print_page.batch_box.currentIndex()
+        if mode and n > 1:
+            fronts = []
+            backs = []
+            finished = []
+            for outer, inner in sheets:
+                inside_only = inner is not None and r.blank and r.blank[outer]
+                fronts.append(inner if inside_only else outer)
+                if inner is None or inside_only:
+                    finished.append(r.labels[outer].split(",", 1)[0])
+                else:
+                    backs.append(inner)
+            first = small(r.images[fronts[0]])
+            steps.append(PrintStep("Положите стопку в лоток",
+                                   f"Нужно листков: {n}. Разверните их и положите стопкой, коротким краем к принтеру. "
+                                   "Запомните, какой край войдёт первым.",
+                                   "insert", first, "Печатать первую сторону",
+                                   job([r.images[k] for k in fronts]), mini=first))
+            if backs:
+                if mode == 2:
+                    backs.reverse()
+                skip = ("Эти листки уже готовы, отложите их: " + ", ".join(finished) + ". ") if finished else ""
+                label = r.labels[backs[0] - 1]
+                steps.append(PrintStep("Переверните стопку",
+                                       "Дождитесь последнего листка. " + skip +
+                                       "Верните стопку в лоток текстом {лицом}. В принтер должен войти тот же короткий край. "
+                                       f"Проверьте, какой листок принтер захватит первым: {label}.",
+                                       "flip", small(r.images[backs[0] - 1]), "Печатать обороты",
+                                       job([r.images[k] for k in backs]), mini=small(r.images[backs[0]]), stack=len(backs) > 1))
+            steps.append(PrintStep("Соберите конспект", done,
+                                   "fold", first, "Готово"))
+            return steps
         for i, (outer, inner) in enumerate(sheets):
             head = r.labels[outer].split(",", 1)[0] + ": "
             if r.blank and r.blank[outer] and inner is not None:
@@ -2577,28 +2630,17 @@ class MainWindow(QMainWindow):
             outer_img = small(r.images[outer])
             steps.append(PrintStep(
                 head + ("положите чистый двойной листок" if i == 0 else "положите следующий чистый листок"),
-                "Развёрнутым, узкой стороной в лоток, как на картинке. Напечатается: "
+                "Разверните листок и положите его коротким краем к принтеру. На этой стороне будет: "
                 + r.labels[outer].split(": ", 1)[-1] + "." + more,
                 "insert", outer_img, "Печатать наружную сторону", job([r.images[outer]]), mini=outer_img))
             if inner is None:
                 continue
             steps.append(PrintStep(
                 head + "переверните листок",
-                "Положите листок напечатанной стороной {лицом}, отмеченным краем снова вперёд. Проверьте, что принтер будет печатать на чистой стороне. Дайте чернилам высохнуть. "
+                "Дайте чернилам высохнуть. Верните листок в лоток текстом {лицом}. Подайте его тем же коротким краем. "
                 "Напечатается: " + r.labels[inner].split(": ", 1)[-1] + ".",
                 "flip", outer_img, "Печатать внутреннюю сторону", job([r.images[inner]]),
                 mini=small(r.images[inner])))
-        if r.labels[0].startswith("Тетрадь "):
-            done = "Разложите листки по тетрадям и номерам из плана печати, затем сложите каждую тетрадь."
-        elif self.range_edit.text().strip():
-            done = "Верните напечатанные листки на их места по номерам в плане."
-        elif n > 1 and self.nested_box.isChecked():
-            done = ("Листок 1 снаружи, в него вложите листок 2" + (", в него листок 3" if n > 2 else "")
-                    + (" и так далее" if n > 3 else "") + ". Сложите пополам — страницы пойдут по порядку.")
-        elif n > 1:
-            done = "Сложите листки стопкой по номерам, листок 1 сверху, и согните пополам."
-        else:
-            done = "Страницы пойдут по порядку, как в тетради."
         steps.append(PrintStep("Сложите пополам", done, "fold", small(r.images[sheets[0][0]]), "Готово"))
         for st in steps:
             st.title = st.title[:1].upper() + st.title[1:]
@@ -2637,10 +2679,15 @@ class MainWindow(QMainWindow):
         painter.setRenderHint(QPainter.LosslessImageRendering, True)
         factor = printer.resolution() / dpi
         for k, im in enumerate(images):
-            if k:
-                printer.newPage()
+            if k and not printer.newPage():
+                printer.abort()
+                painter.end()
+                QMessageBox.warning(self, APP_NAME, "Принтер прервал задание. Проверьте очередь и уже отпечатанные листки.")
+                return False
             painter.drawImage(QRectF(0, 0, im.width*factor, im.height*factor), to_qimage(im))
-        painter.end()
+        if not painter.end() or printer.printerState() in (QPrinter.Error, QPrinter.Aborted):
+            QMessageBox.warning(self, APP_NAME, "Задание прервано. Проверьте очередь принтера и отпечатанные листки.")
+            return False
         return True
 
     # ---------- обновления ----------

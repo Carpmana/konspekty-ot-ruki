@@ -12,7 +12,7 @@ from typing import Callable
 from PySide6.QtCore import QEasingCurve, QPointF, QRectF, Qt, QTimer, QVariantAnimation, Signal
 from PySide6.QtGui import QColor, QFont, QIcon, QImage, QPainter, QPainterPath, QPen, QPixmap, QTransform
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea, QVBoxLayout, QWidget,
+    QApplication, QComboBox, QFrame, QHBoxLayout, QLabel, QMessageBox, QPushButton, QScrollArea, QVBoxLayout, QWidget,
 )
 
 from . import icons
@@ -32,6 +32,7 @@ class PrintStep:
     action: Callable[[], bool] | None = None  # печать; False — остаться на шаге
     spread: bool = True  # двойной листок (иначе одна страница)
     mini: QImage | None = None  # миниатюра того, что напечатается на этом шаге (для плана)
+    stack: bool = False
 
 
 class PrintScene(QWidget):
@@ -39,10 +40,11 @@ class PrintScene(QWidget):
 
     def __init__(self):
         super().__init__()
-        self.setMinimumSize(360, 360)
+        self.setMinimumSize(160, 140)
         self.scene = "insert"
         self.image: QImage | None = None
         self.spread = True
+        self.stack = False
         self.face_up = True
         self.t = 0.0
         self.anim = QVariantAnimation(self)
@@ -57,8 +59,10 @@ class PrintScene(QWidget):
         self.t = float(v)
         self.update()
 
-    def show_step(self, scene: str, image: QImage | None, spread: bool) -> None:
+    def show_step(self, scene: str, image: QImage | None, spread: bool, stack: bool = False) -> None:
         self.scene, self.image, self.spread = scene, image, spread
+        self.stack = stack
+        self.anim.setDuration(6500 if scene == "flip" else 2600)
         self.anim.setCurrentTime(0)
         self.update()
 
@@ -127,7 +131,7 @@ class PrintScene(QWidget):
         f.setBold(True)
         p.setFont(f)
         p.setPen(QColor("#b4600f"))
-        p.drawText(QRectF(0, y, self.width(), 22), Qt.AlignHCenter, text)
+        p.drawText(QRectF(0, y, 480, 22), Qt.AlignHCenter, text)
         p.restore()
 
     @staticmethod
@@ -139,7 +143,10 @@ class PrintScene(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         p.setRenderHint(QPainter.SmoothPixmapTransform)
-        cx = self.width() / 2
+        scale = min(1.0, self.width() / 480, self.height() / 420)
+        p.translate((self.width() - 480 * scale) / 2, (self.height() - 420 * scale) / 2)
+        p.scale(scale, scale)
+        cx = 240
         t = self.t
         w, h = self._sheet_size()
         base = QRectF(cx - w / 2, 150, w, h)
@@ -160,20 +167,7 @@ class PrintScene(QWidget):
             p.setOpacity(1.0)
             self._printer(p, cx, blink)
         elif self.scene == "flip":
-            self._printer(p, cx, False)
-            u = self._ease((t - 0.12) / 0.5)
-            c = math.cos(math.pi * u)
-            sx = max(abs(c), 0.02)
-            p.save()
-            p.setTransform(QTransform().translate(cx, 0).scale(sx, 1), False)
-            r = QRectF(-w / 2, base.top(), w, h)
-            if c >= 0:
-                self._paper(p, r, self.image)
-            else:
-                self._paper(p, r, None, grid=True)
-            self._edge(p, r)
-            p.restore()
-            self._caption(p, "оранжевый край снова вперёд", base.bottom() + 12)
+            self._flip(p, base, t)
         else:  # insert
             self._printer(p, cx, False)
             bob = 6 * math.sin(2 * math.pi * t)
@@ -190,8 +184,64 @@ class PrintScene(QWidget):
             path.lineTo(cx + 7, ay + 1)
             p.drawPath(path)
             p.restore()
-            self._caption(p, "этим краем в принтер", base.bottom() + 12)
+            self._caption(p, "этот край входит первым", base.bottom() + 12)
         p.end()
+
+    def _flip(self, p: QPainter, base: QRectF, t: float) -> None:
+        turn = self._ease((t - 0.25) / 0.36)
+        feed = self._ease((t - 0.69) / 0.16)
+        angle = math.pi * turn
+        width = max(4.0, base.width() * abs(math.cos(angle)))
+        lift = 14 * math.sin(angle)
+        r = QRectF(base.center().x() - width / 2, base.top() - lift - 64 * feed,
+                   width, base.height())
+        printed = (turn < 0.5) == self.face_up
+        if self.stack:
+            p.setPen(QPen(QColor("#98a6ad"), 1))
+            p.setBrush(QColor("#edf1f2"))
+            for depth in (9, 6, 3):
+                p.drawRect(r.translated(depth * math.sin(angle), depth))
+        self._paper(p, r, self.image if printed else None, grid=not printed)
+        self._edge(p, r)
+
+        if width > 100:
+            p.save()
+            label = QRectF(r.center().x() - 48, r.center().y() + 32, 96, 24)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor("#e5f2ec" if printed else "#edf1f5"))
+            p.drawRoundedRect(label, 5, 5)
+            p.setPen(QColor("#175a42" if printed else "#354251"))
+            p.drawText(label, Qt.AlignCenter, "Текст" if printed else "Оборот")
+            p.restore()
+
+        # Метки захвата остаются на длинных краях при повороте вокруг продольной оси.
+        if t < 0.72:
+            p.save()
+            p.setPen(QPen(QColor(ACCENT), 2))
+            p.setBrush(QColor("#d9efe5"))
+            for x in (r.left(), r.right()):
+                p.drawRoundedRect(QRectF(x - 7, r.center().y() - 17, 14, 34), 7, 7)
+            p.restore()
+        self._printer(p, base.center().x(), False)
+        if 0.22 <= t < 0.65:
+            p.save()
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(QColor(ACCENT), 3, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            arrow = QPainterPath(QPointF(190, 127))
+            arrow.cubicTo(203, 101, 268, 101, 290, 125)
+            arrow.lineTo(277, 123)
+            arrow.moveTo(290, 125)
+            arrow.lineTo(289, 113)
+            p.drawPath(arrow)
+            p.restore()
+
+        if t < 0.25:
+            caption = "Возьмите стопку за длинные края" if self.stack else "Возьмите листок за длинные края"
+        elif t < 0.65:
+            caption = "Переверните через длинный край"
+        else:
+            caption = "В лоток текстом " + ("вниз" if self.face_up else "вверх") + " • тот же край вперёд"
+        self._caption(p, caption, 394)
 
     def _fold(self, p: QPainter, cx: float, t: float) -> None:
         """Развёрнутый листок складывается пополам: левая половина уходит
@@ -281,8 +331,13 @@ class PrintPage(QWidget):
         sl = QVBoxLayout(self.settings_box)
         sl.setContentsMargins(0, 12, 0, 0)
         sl.setSpacing(6)
-        if settings is not None:
-            sl.addWidget(settings)
+        sl.addWidget(QLabel("Настройки печати", objectName="section"))
+        self.batch_box = QComboBox()
+        self.batch_box.addItems(["По одному листку",
+                                 "Стопкой · обороты с первого листка",
+                                 "Стопкой · обороты с последнего листка"])
+        self.batch_box.setToolTip("Выберите, какой из отпечатанных листов принтер захватит первым после переворота стопки.")
+        sl.addWidget(self.batch_box)
         face = QHBoxLayout()
         face.addWidget(QLabel("Принтер печатает на стороне,\nкоторая в лотке"))
         face.addStretch(1)
@@ -295,14 +350,20 @@ class PrintPage(QWidget):
         self.face_box.currentIndexChanged.connect(lambda *_: self._show())
         face.addWidget(self.face_box)
         sl.addLayout(face)
-        ll.addWidget(self.settings_box)
+        if settings is not None:
+            sl.addWidget(settings)
+        sl.addStretch(1)
+        self.settings_scroll = QScrollArea()
+        self.settings_scroll.setFrameShape(QFrame.NoFrame)
+        self.settings_scroll.setWidgetResizable(True)
+        self.settings_scroll.setWidget(self.settings_box)
+        ll.addWidget(self.settings_scroll, 2)
         lay.addWidget(left)
 
         right = QWidget()
         rl = QVBoxLayout(right)
         rl.setContentsMargins(30, 24, 30, 24)
         rl.setSpacing(10)
-        rl.addStretch(1)
         self.title = QLabel(objectName="stepTitle")
         self.title.setAlignment(Qt.AlignCenter)
         self.title.setWordWrap(True)
@@ -314,9 +375,9 @@ class PrintPage(QWidget):
         self.scene = PrintScene()
         self.scene.setFixedSize(480, 420)
         self.scene.face_up = face_up
-        rl.addWidget(self.scene, 0, Qt.AlignHCenter)
+        rl.addWidget(self.scene, 1)
         buttons = QHBoxLayout()
-        buttons.addStretch(1)
+        buttons.setSpacing(12)
         self.back_btn = QPushButton("Назад")
         self.back_btn.clicked.connect(self._back)
         self.next_btn = QPushButton(objectName="primary")
@@ -324,11 +385,11 @@ class PrintPage(QWidget):
         for b in (self.back_btn, self.next_btn):
             b.setMinimumHeight(40)
             b.setMinimumWidth(120)
-            buttons.addWidget(b)
-        self.next_btn.setMinimumWidth(230)
+        buttons.addWidget(self.back_btn)
         buttons.addStretch(1)
+        buttons.addWidget(self.next_btn)
+        self.next_btn.setMinimumWidth(230)
         rl.addLayout(buttons)
-        rl.addStretch(1)
         lay.addWidget(right, 1)
         self.set_plan([], False)
 
@@ -371,7 +432,7 @@ class PrintPage(QWidget):
             hl.addWidget(mini)
             self.list_layout.insertWidget(i, row)
             self.rows.append((row, dot, t1, t2, mini))
-        self.settings_box.setVisible(not running)
+        self.settings_scroll.setVisible(not running)
         self._show()
 
     def _text(self, st: PrintStep) -> str:
@@ -384,6 +445,7 @@ class PrintPage(QWidget):
 
     def _show(self) -> None:
         self.scene.face_up = self.face_up
+        self.back_btn.setVisible(not self.running or self.index < len(self.steps) - 1)
         if not self.steps:
             self.title.setText("Нечего печатать")
             self.text.setText("Вставьте текст на шаге «Текст» — здесь появится план печати.")
@@ -403,13 +465,13 @@ class PrintPage(QWidget):
         st = self.steps[self.index]
         self.title.setText(st.title)
         self.text.setText(self._text(st))
-        self.scene.show_step(st.scene, st.image, st.spread)
+        self.scene.show_step(st.scene, st.image, st.spread, st.stack)
         if not self.running:
             self.next_btn.setText("Начать печать…")
             self.next_btn.setIcon(icons.icon("printer", "#ffffff"))
             self.back_btn.setText("Назад")
             return
-        self.back_btn.setText("Остановить" if self.index == 0 else "Назад")
+        self.back_btn.setText("Остановить" if self.printed else "Отмена")
         self.next_btn.setText(st.button)
         if st.action is not None:
             self.next_btn.setIcon(icons.icon("printer", "#ffffff"))
@@ -420,16 +482,13 @@ class PrintPage(QWidget):
     def _back(self) -> None:
         if not self.running:
             self.back_requested.emit()
-        elif self.index == 0:
-            self.stop()
         else:
-            self.index -= 1
-            self._show()
+            self.stop()
 
     def stop(self, done: bool = False) -> None:
         self.running = False
         self.index = 0
-        self.settings_box.show()
+        self.settings_scroll.show()
         self._show()
         self.finished.emit(done)
 
@@ -454,6 +513,9 @@ class PrintPage(QWidget):
         st = self.steps[self.index]
         try:
             ok = st.action()
+        except Exception as error:
+            ok = False
+            QMessageBox.warning(self, "Печать", f"Сбой при отправке задания. Проверьте очередь принтера перед повтором.\n{error}")
         finally:
             QApplication.restoreOverrideCursor()
         if not ok:
