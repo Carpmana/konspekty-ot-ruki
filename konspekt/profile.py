@@ -160,9 +160,11 @@ class Profile:
 
     # ---------- образцы ----------
 
-    def add_extracted(self, extracted: list[ExtractedSample]) -> list[GlyphSample]:
+    def add_extracted(self, extracted: list[ExtractedSample], progress=None) -> list[GlyphSample]:
         added = []
-        for e in extracted:
+        for i, e in enumerate(extracted):
+            if progress and i % 8 == 0:
+                progress(i, len(extracted))
             sid = uuid.uuid4().hex[:12]
             fname = f"samples/{sid}.png"
             img = (np.clip(e.alpha, 0, 1) * 255).astype(np.uint8)

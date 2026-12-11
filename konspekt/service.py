@@ -7,6 +7,8 @@
 import math
 import os
 import sys
+from functools import lru_cache, partial
+from typing import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -69,6 +71,12 @@ def default_profiles_dir() -> Path:
     return Path(__file__).resolve().parents[1] / "profiles"
 
 
+@lru_cache(maxsize=1024)
+def _profile_name(directory: Path, mtime_ns: int, size: int, inode: int) -> str:
+    """Кэшируем только имя. Изменение или замена profile.json меняет ключ."""
+    return Profile.load(directory).name
+
+
 def list_profiles(profiles_dir: str | Path, errors: list[str] | None = None) -> list[tuple[str, Path]]:
     """(имя, папка) всех профилей в папке, по алфавиту.
 
@@ -79,12 +87,15 @@ def list_profiles(profiles_dir: str | Path, errors: list[str] | None = None) -> 
         return []
     out = []
     for d in sorted(root.iterdir()):
-        if (d / PROFILE_FILE).exists():
-            try:
-                out.append((Profile.load(d).name, d))
-            except Exception as e:
-                if errors is not None:
-                    errors.append(f"{d.name}: {type(e).__name__}: {e}")
+        try:
+            info = (d / PROFILE_FILE).stat()
+            name = _profile_name(d, info.st_mtime_ns, info.st_size, info.st_ino)
+            out.append((name, d))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except Exception as e:
+            if errors is not None:
+                errors.append(f"{d.name}: {type(e).__name__}: {e}")
     return sorted(out, key=lambda p: p[0].lower())
 
 
@@ -199,18 +210,18 @@ class ImportPreview:
         return self.report.samples
 
 
-def scan_import(profile_dir: str | Path, name: str, files: list[str | Path]) -> ImportPreview:
+def scan_import(profile_dir: str | Path, name: str, files: list[str | Path], progress=None) -> ImportPreview:
     """Вырезает буквы из сканов, профиль пока не меняет."""
     root = Path(profile_dir)
     prof = Profile.load(root) if (root / PROFILE_FILE).exists() else None
     new, skipped = [], []
     for f in map(Path, files):
         (skipped if prof is not None and f.exists() and prof.is_imported(f) else new).append(f)
-    rep = import_files(new) if new else ImportReport()
+    rep = import_files(new, progress) if new else ImportReport()
     return ImportPreview(root, prof.name if prof else name, new, [str(f) for f in skipped], rep)
 
 
-def finish_import(preview: ImportPreview, keep: list[bool] | None = None) -> ImportResult:
+def finish_import(preview: ImportPreview, keep: list[bool] | None = None, progress=None) -> ImportResult:
     """Добавляет вырезанные буквы в профиль (создаёт его, если нет).
 
     keep — для каждого образца: брать ли его. Не взятые тоже сохраняются,
@@ -220,7 +231,7 @@ def finish_import(preview: ImportPreview, keep: list[bool] | None = None) -> Imp
     rep = preview.report
     if not preview.new_files:
         return ImportResult(root, prof.name, total_samples=len(prof.samples), skipped=preview.skipped)
-    added = prof.add_extracted(rep.samples)
+    added = prof.add_extracted(rep.samples, progress=progress)
     if keep is not None:
         for s, k in zip(added, keep):
             s.enabled = bool(k)
@@ -455,8 +466,37 @@ class Options:
 
 
 @dataclass
+class PrintImage:
+    """Одна сторона. Храним команды отрисовки, пока она не понадобится принтеру."""
+    size: tuple[int, int]
+    draw: Callable[[], Image.Image]
+    ready: Image.Image | None = None
+
+    def take(self) -> Image.Image:
+        if self.ready is None:
+            return self.draw()
+        image, self.ready = self.ready, None
+        return image
+
+
+def _adjust_print(image, opts, dpi, rotate):
+    if isinstance(image, PrintImage):
+        return PrintImage(image.size, lambda: _adjust_print(image.take(), opts, dpi, rotate))
+    return printer_shift(image.rotate(180) if rotate else image, opts, dpi)
+
+
+def prepare_print(text, prof, opts, page_range="", preview=None):
+    plan = render_text(text, prof, opts, PRINT_DPI, True, page_range, deferred=True, preview=preview)
+    if plan.images:
+        first = 1 if plan.blank and plan.blank[0] else 0
+        image = plan.images[first]
+        image.ready = image.draw()
+    return plan
+
+
+@dataclass
 class Rendered:
-    images: list[Image.Image]
+    images: list[Image.Image | PrintImage]
     missing: set[str]
     dpi: int
     size_mm: tuple[float, float] = (210.0, 297.0)
@@ -464,6 +504,9 @@ class Rendered:
     blank: list[bool] = field(default_factory=list)  # сторона листка без текста: не печатается
 
     fold_x_px: list[int] = field(default_factory=list)
+    preview_layout: lay.Layout | None = None
+    preview_text: str = ""
+    preview_profile: Profile | None = None
 
     @property
     def is_spread(self) -> bool:
@@ -553,14 +596,15 @@ def spread_text_area(opts: Options):
 
 
 def render_text(text: str, prof: Profile, opts: Options, dpi: int = PREVIEW_DPI,
-                for_print: bool = False, page_range: str = "") -> Rendered:
+                for_print: bool = False, page_range: str = "", cancelled=None,
+                first_page=None, *, deferred=False, preview: Rendered | None = None, progress=None) -> Rendered:
     """Текст → картинки страниц. Вёрстка в миллиметрах, поэтому предпросмотр
     и печать при разном dpi дают одинаковые страницы.
 
     for_print: чернила сплошным цветом на белом (см. render._draw_solid); с
     real_paper на картинке только текст (бумага — настоящий листок)."""
     f = opts.fmt
-    if not text.strip():
+    if not text.strip() or (cancelled is not None and cancelled()):
         return Rendered([], set(), dpi, f.size_mm)
     s = opts.settings(dpi)
     calibrated = opts.real_paper and opts.use_spread
@@ -575,7 +619,14 @@ def render_text(text: str, prof: Profile, opts: Options, dpi: int = PREVIEW_DPI,
         s = replace(s, spread_widths=widths,
                     margin_top_mm=max(s.margin_top_mm, min_top_margin),
                     margin_bottom_mm=max(s.margin_bottom_mm, bottom + 5))
-    layout = lay.typeset(text, prof, s)
+    # Координаты вёрстки заданы в мм. Поля драйвера могут изменить ширину строк.
+    layout = None
+    if preview and preview.preview_profile is prof and preview.preview_text == text:
+        previous = preview.preview_layout
+        if previous and replace(previous.settings, dpi=dpi) == s:
+            layout = previous
+    if layout is None:
+        layout = lay.typeset(text, prof, s)
     ink_only = for_print and opts.real_paper
     W = s.page_mm[0]
     pages = list(layout.pages)
@@ -585,6 +636,10 @@ def render_text(text: str, prof: Profile, opts: Options, dpi: int = PREVIEW_DPI,
     images = []
     placeholder = None
     for i, page in enumerate(pages):
+        if progress:
+            progress(i, len(pages))
+        if cancelled is not None and cancelled():
+            return Rendered([], set(), dpi, f.size_mm)
         if page_range and i + 1 not in chosen:
             if opts.use_spread:
                 if placeholder is None:
@@ -604,15 +659,25 @@ def render_text(text: str, prof: Profile, opts: Options, dpi: int = PREVIEW_DPI,
             ps = replace(ps, solid_print=True, ink_color=(0, 0, 0) if opts.black_print else ps.ink_color)
         if ink_only:
             ps = replace(ps, paper="blank")
-        images.append(render_page(page, prof, ps, i))
+        if deferred:
+            size = tuple(round(mm_to_px(v, dpi)) for v in s.page_mm)
+            images.append(PrintImage(size, partial(render_page, page, prof, ps, i)))
+        else:
+            images.append(render_page(page, prof, ps, i))
+        if i == 0 and first_page is not None and len(layout.pages) > 4:
+            first_page(images[0], len(layout.pages))
     r = Rendered(images, set(layout.missing), dpi, s.page_mm)
     if opts.use_spread:
         r = to_spreads(r, len(layout.pages), opts.nested, opts if opts.a4_spread else None,
-                       opts.notebook_pages, chosen if page_range else None)
+                       opts.notebook_pages, chosen if page_range else None, release_pages=True)
+    if first_page is not None or cancelled is not None:
+        r.preview_layout = layout
+        r.preview_text = text
+        r.preview_profile = prof
     if ink_only and not opts.a4_spread:
         # Сдвиг принтера одинаков для каждой стороны в лотке, поэтому оборот
         # сначала поворачиваем, а потом сдвигаем.
-        r.images = [printer_shift(im.rotate(180) if r.is_spread and k % 2 and opts.flip_back else im, opts, dpi)
+        r.images = [_adjust_print(im, opts, dpi, r.is_spread and k % 2 and opts.flip_back)
                     for k, im in enumerate(r.images)]
     return r
 
@@ -634,14 +699,32 @@ def sheet_pages(sheets: int, nested: bool) -> list[tuple[tuple[int, int], tuple[
     return out
 
 
+def _compose_side(sources, step, paper_size, canvas_size, rotate, dx, dy, release_pages):
+    side = Image.new("RGB", paper_size, "white")
+    for col, source in sources:
+        image = source.take() if isinstance(source, PrintImage) else source
+        side.paste(image, (col * step, 0))
+        if release_pages:
+            image.close()
+    if rotate:
+        side = side.rotate(180)
+    if canvas_size == paper_size and not (dx or dy):
+        return side
+    canvas = Image.new("RGB", canvas_size, "white")
+    canvas.paste(side, (dx, dy))
+    return canvas
+
+
 def to_spreads(r: Rendered, real: int | None = None, nested: bool = False, feed: Options | None = None,
-               notebook_pages: int = 0, chosen: set[int] | None = None) -> Rendered:
+               notebook_pages: int = 0, chosen: set[int] | None = None, *,
+               release_pages: bool = False) -> Rendered:
     """Страницы тетради → стороны развёрнутых двойных листков (две страницы рядом).
 
     У каждого листка сначала печатается наружная сторона, потом листок
     переворачивают и печатают внутреннюю. real — сколько страниц с текстом;
     сторона, где обе страницы пустые, помечается в blank и не печатается."""
     w, h = r.images[0].size
+    deferred = any(isinstance(image, PrintImage) for image in r.images)
     real = len(r.images) if real is None else real
     sheets = len(r.images) // 4
     sides, labels, blank, folds = [], [], [], []
@@ -657,21 +740,18 @@ def to_spreads(r: Rendered, real: int | None = None, nested: bool = False, feed:
             continue
         for nums, where in ((outer, "снаружи"), (inner, "внутри")):
             step = round(mm_to_px(feed.second_start_mm, r.dpi)) if feed else w
-            side = Image.new("RGB", (step + w, h), "white")
-            for col, num in enumerate(nums):
-                if num <= len(r.images) and (chosen is None or num in chosen):
-                    side.paste(r.images[num - 1], (col * step, 0))
-            fold = step
-            if feed:
-                dx = round(mm_to_px(feed.a4_origin_x_mm + feed.offset_x_mm, r.dpi))
-                dy = round(mm_to_px(feed.offset_y_mm, r.dpi))
-                if feed.flip_back and where == "внутри":
-                    fold = w
-                    side = side.rotate(180)
-                canvas = Image.new("RGB", tuple(round(mm_to_px(v, r.dpi)) for v in (297, 210)), "white")
-                canvas.paste(side, (dx, dy))
-                fold += dx
-                side = canvas
+            sources = [(col, r.images[num - 1]) for col, num in enumerate(nums)
+                       if num <= len(r.images) and (chosen is None or num in chosen)]
+            rotate = bool(feed and feed.flip_back and where == "внутри")
+            dx = round(mm_to_px(feed.a4_origin_x_mm + feed.offset_x_mm, r.dpi)) if feed else 0
+            dy = round(mm_to_px(feed.offset_y_mm, r.dpi)) if feed else 0
+            fold = (w if rotate else step) + dx
+            size = tuple(round(mm_to_px(v, r.dpi)) for v in (297, 210)) if feed else (step + w, h)
+            draw = partial(_compose_side, sources, step, (step + w, h), size, rotate, dx, dy, release_pages)
+            if deferred:
+                side = PrintImage(size, draw)
+            else:
+                side = draw()
             sides.append(side)
             folds.append(fold)
             empty = not visible.intersection(nums)
@@ -685,8 +765,10 @@ def to_spreads(r: Rendered, real: int | None = None, nested: bool = False, feed:
     return Rendered(sides, r.missing, r.dpi, (297., 210.) if feed else (2 * W, H), labels, blank, folds)
 
 
-def export_pdf(text: str, prof: Profile, opts: Options, path: str | Path, dpi: int = EXPORT_DPI) -> Rendered:
-    r = render_text(text, prof, opts, dpi, for_print=True)
+def export_pdf(text: str, prof: Profile, opts: Options, path: str | Path, dpi: int = EXPORT_DPI, progress=None) -> Rendered:
+    r = render_text(text, prof, opts, dpi, for_print=True, progress=progress)
+    if progress:
+        progress(0, 0)
     save_pdf(r.images, path, dpi)
     return r
 

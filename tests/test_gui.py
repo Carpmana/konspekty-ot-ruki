@@ -376,6 +376,7 @@ def test_print_wizard_steps(app, window, profile, tmp_path):
     with pymupdf.open(out) as d:
         assert d.page_count == 1  # каждый заход в принтер — отдельное задание
     page = window.print_page
+    page.refeed_box.setChecked(False)  # проверяем ручной переворот независимо от принтера Windows
     page.set_plan(steps, True)
     assert window.stack.currentIndex() == 0
     page._advance()
@@ -746,3 +747,53 @@ def test_print_interrupted_between_pages(window, tmp_path, monkeypatch):
     sheet = Image.new("RGB", (80, 80), "white")
     assert not window._paint_images(printer, [sheet, sheet], 72)
     assert messages and "прервал" in messages[0]
+
+
+def test_canon_refeed_default_and_override(window):
+    device = "Canon MF3010"
+    window._load_refeed(device)
+    assert window.print_page.refeed_box.isChecked()
+    window.print_page.refeed_box.click()
+    window._load_refeed("Other printer")
+    assert not window.print_page.refeed_box.isChecked()
+    window._load_refeed(device)
+    assert not window.print_page.refeed_box.isChecked()
+    window.print_page.refeed_box.click()
+    window._load_refeed(device)
+    assert window.print_page.refeed_box.isChecked()
+
+
+def test_streamed_print_batches(window, app, profile, tmp_path, monkeypatch):
+    import pymupdf
+    from PySide6.QtPrintSupport import QPrinter
+
+    monkeypatch.setattr(sv, "PRINT_DPI", 72)
+    opts = sv.Options(page="notebook", spread=True, real_paper=True, flip_back=True,
+                      offset_y_mm=2, nested=True)
+    text = "Ощущение и восприятие. " * 150
+    expected = sv.render_text(text, profile, opts, 72, True)
+    plan = sv.prepare_print(text, profile, opts)
+    assert plan.labels == expected.labels and len(plan.sheets()) > 1
+    assert sum(side.ready is not None for side in plan.images) == 1
+    for side, original in zip(plan.images, expected.images):
+        with side.take() as rendered:
+            assert rendered.tobytes() == original.tobytes()
+
+    printer = QPrinter()
+    printer.setOutputFormat(QPrinter.PdfFormat)
+    page = window.print_page
+    page.batch_box.setCurrentIndex(2)
+    page.set_plan(window.print_steps(printer, plan), True)
+    for i in range(2):
+        out = tmp_path / f"pass{i}.pdf"
+        printer.setOutputFileName(str(out))
+        page.next_btn.click()
+        timer = QtCore.QElapsedTimer()
+        timer.start()
+        while page.index == i:
+            app.processEvents(QtCore.QEventLoop.AllEvents, 50)
+            assert timer.elapsed() < 30000
+        with pymupdf.open(out) as pdf:
+            assert len(pdf) == sum(not value for value in plan.blank[i::2])
+    assert page.printed == 2
+    page.stop()

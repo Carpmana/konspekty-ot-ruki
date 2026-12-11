@@ -6,6 +6,13 @@
 чтобы окно не зависало. Сами действия — в service.py.
 """
 
+if __name__ == "__main__":
+    from .startup import main as launch
+    raise SystemExit(launch())
+
+
+from functools import partial
+from urllib.parse import quote
 import datetime
 import os
 import sys
@@ -21,7 +28,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import (
     QAction, QColor, QDesktopServices, QFont, QIcon, QImage, QPen, QKeySequence, QPageLayout, QPageSize, QPainter, QPixmap,
 )
-from PySide6.QtPrintSupport import QPrintDialog, QPrinter
+from PySide6.QtPrintSupport import QPrintDialog, QPrinter, QPrinterInfo
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout,
     QFrame, QGraphicsDropShadowEffect, QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget,
@@ -36,6 +43,7 @@ from .layout import Settings as LayoutSettings, typeset
 from .profile import DRAWN_SOURCE, RAISE_LIMITS_MM, SCALE_LIMITS, GlyphSample, Profile
 from .render import render_page
 from .print_wizard import PrintPage, PrintStep
+from .progress import WorkProgress, InkSplash
 from .symbols import GROUPS
 from .template import TEMPLATE_SETS, save_symbol_pdf, save_template_pdf
 from .viewer import PagesView
@@ -1202,6 +1210,8 @@ class WelcomeDialog(QDialog):
 
 
 class MainWindow(QMainWindow):
+    first_page_ready = Signal(int, QImage, int)
+
     def __init__(self, profiles_dir: str | Path | None = None, settings: QSettings | None = None,
                  blank: bool = False):
         super().__init__()
@@ -1215,6 +1225,9 @@ class MainWindow(QMainWindow):
         self.profile: Profile | None = None
         self._generation = 0  # устаревшие результаты предпросмотра отбрасываются
         self._busy_tasks: set[Task] = set()
+        self._preview_length = 0
+        self._preview_pending = False
+        self.first_page_ready.connect(self._show_first_page)
         self.last_missing: set[str] = set()
 
         self.timer = QTimer(self)
@@ -1223,6 +1236,10 @@ class MainWindow(QMainWindow):
         self.timer.timeout.connect(self.refresh_preview)
 
         self._build_ui()
+        self.work_progress = WorkProgress(self)
+        self.statusBar().addPermanentWidget(self.work_progress, 1)
+        self.work_progress.hide()
+        self._preview_progress = 0
         self._build_menu()
         self._restore()
         self.reload_profiles(self.qs.value("profile", ""))
@@ -1650,8 +1667,9 @@ class MainWindow(QMainWindow):
 
         # шаг 3: печать
         self.print_page = PrintPage(print_settings, self.qs.value("face_up", "true") in (True, "true"))
-        self.print_page.refeed_box.setChecked(self.qs.value("refeed_as_output", False, type=bool))
-        self.print_page.refeed_box.toggled.connect(lambda enabled: self.qs.setValue("refeed_as_output", enabled))
+        self._refeed_printer = self.qs.value("last_print_device", QPrinterInfo.defaultPrinterName())
+        self._load_refeed(self._refeed_printer)
+        self.print_page.refeed_box.clicked.connect(self._save_refeed)
         self.print_page.batch_box.currentIndexChanged.connect(lambda *_: self._update_plan())
         self.print_page.start_requested.connect(self.print_pages)
         self.print_page.back_requested.connect(lambda: self.go_step(1))
@@ -1928,6 +1946,9 @@ class MainWindow(QMainWindow):
         q.setValue("view_template", self.tpl_box.currentText())
 
     def closeEvent(self, e):
+        if getattr(self, "_sending_pages", False):
+            e.ignore()
+            return
         self._save_settings()
         super().closeEvent(e)
 
@@ -2379,6 +2400,7 @@ class MainWindow(QMainWindow):
     # ---------- предпросмотр ----------
 
     def schedule_preview(self, *_):
+        self._generation += 1
         self.timer.start()
 
     def next_variant(self):
@@ -2386,6 +2408,9 @@ class MainWindow(QMainWindow):
 
     def refresh_preview(self):
         self.timer.stop()
+        self.work_progress.finish(self._preview_progress)
+        self._generation += 1
+        self._preview_pending = False
         text = self.text_edit.toPlainText()
         if self.profile is None:
             self.pages_label.clear()
@@ -2407,16 +2432,47 @@ class MainWindow(QMainWindow):
             self.pages.show_hint("Вставьте текст на шаге «Текст» — здесь появятся страницы.")
             self._set_missing(set())
             return
-        self._generation += 1
         gen = self._generation
-        self.statusBar().showMessage("Генерация страниц…")
-        self._start(Task(sv.render_text, text, self.profile, self.options(), sv.PREVIEW_DPI,
-                         on_done=lambda r, g=gen: self._preview_done(g, r),
-                         on_fail=lambda msg: self.statusBar().showMessage(f"Ошибка: {msg}")))
+        token = self.work_progress.begin("Готовлю страницы") if self.isEnabled() else -1
+        self._preview_progress = token
+        render = partial(sv.render_text, progress=lambda n, total: self.work_progress.changed.emit(token, n, total))
+        def show_first(image, count):
+            if gen == self._generation:
+                self.first_page_ready.emit(gen, to_qimage(image), count)
+
+        # При небольших правках сохраняем текущую позицию в просмотрщике.
+        bulk_change = not self.pages.page_count() or abs(len(text) - self._preview_length) > 1000
+        self._preview_length = len(text)
+        self._start(Task(render, text, self.profile, self.options(), sv.PREVIEW_DPI,
+                         False, "", lambda: gen != self._generation, show_first if bulk_change else None,
+                         on_done=lambda r: self._preview_done(gen, r),
+                         on_fail=lambda msg: self._preview_failed(gen, msg)))
+
+    @Slot(int, QImage, int)
+    def _show_first_page(self, gen: int, image: QImage, count: int):
+        if gen != self._generation:
+            return
+        self._preview_pending = True
+        self.pages.set_pages([image], sv.PREVIEW_DPI, False)
+        self.pages_label.setText(f"Первая страница из {count} · готовлю остальные…")
+        self.last_rendered = None
+        self._update_plan()
+
+    def _preview_failed(self, gen: int, message: str):
+        if gen == self._generation:
+            self.work_progress.finish(self._preview_progress)
+            self._preview_pending = False
+            self.pages_label.clear()
+            self.pages.show_hint("Не удалось подготовить страницы.")
+            self.last_rendered = None
+            self._update_plan()
+            self.statusBar().showMessage(f"Ошибка: {message}")
 
     def _preview_done(self, gen: int, r: sv.Rendered):
         if gen != self._generation:
             return
+        self.work_progress.finish(self._preview_progress)
+        self._preview_pending = False
         images = [to_qimage(im) for im in r.images]
         if r.is_spread:  # линия сгиба только на экране, на печать не идёт
             for qi, fold in zip(images, r.fold_x_px):
@@ -2436,6 +2492,7 @@ class MainWindow(QMainWindow):
             self.pages_label.setText(f"{n} {_plural(n, 'страница', 'страницы', 'страниц')} · "
                                      f"{self.page_box.currentText().lower()}, {self.paper_box.currentText().lower()}")
         self.last_rendered = r
+        self._preview_generation = gen
         self._update_plan()
         self.statusBar().clearMessage()
 
@@ -2466,6 +2523,17 @@ class MainWindow(QMainWindow):
                   lambda r: self.statusBar().showMessage(f"Сохранено: {path} ({len(r.images)} стр.)", 8000),
                   "Сохранение PDF…")
 
+    def _load_refeed(self, name):
+        self._refeed_printer = name
+        canon = "mf3010" in "".join(name.lower().split())
+        fallback = canon or self.qs.value("refeed_as_output", False, type=bool)
+        key = "printer_refeed/" + quote(name, safe="")
+        self.print_page.refeed_box.setChecked(self.qs.value(key, fallback, type=bool))
+
+    def _save_refeed(self, enabled):
+        key = "printer_refeed/" + quote(self._refeed_printer, safe="")
+        self.qs.setValue(key, enabled)
+
     def print_pages(self):
         """Выбор принтера и начало печати по шагам (страница «Печать»)."""
         if self.print_page.running:
@@ -2484,6 +2552,8 @@ class MainWindow(QMainWindow):
         printer.setFullPage(True)  # страница рисуется в реальном размере, без масштабирования
         if QPrintDialog(printer, self).exec() != QDialog.Accepted:
             return
+        self._load_refeed(printer.printerName())
+        self.qs.setValue("last_print_device", printer.printerName())
         if opts.use_spread and opts.real_paper:
             layout = spread_print_layout(printer, opts)
             paper = layout.fullRect()
@@ -2501,8 +2571,10 @@ class MainWindow(QMainWindow):
         if opts.use_spread:
             printer.setDuplex(QPrinter.DuplexNone)
             printer.setPageOrder(QPrinter.FirstPageFirst)
-        self._run(sv.render_text, (self.text_edit.toPlainText(), self.profile, opts, sv.PRINT_DPI, True, self.range_edit.text().strip()),
-                  lambda r: self._paint_to_printer(printer, r), "Подготовка страниц к печати…")
+        preview = self.last_rendered if getattr(self, "_preview_generation", None) == self._generation else None
+        self._run(sv.prepare_print, (self.text_edit.toPlainText(), self.profile, opts,
+                                     self.range_edit.text().strip(), preview),
+                  lambda r: self._paint_to_printer(printer, r), "Рассчитываю раскладку и готовлю первый лист…")
 
     def _paint_to_printer(self, printer: QPrinter, r: sv.Rendered, ask_flip: bool = True):
         if ask_flip:
@@ -2544,6 +2616,9 @@ class MainWindow(QMainWindow):
         self.print_page.batch_box.setVisible(bool(r and r.is_spread and len(r.sheets()) > 1))
         if r is None or not r.images:
             self.print_page.set_plan([], False, "")
+            if self._preview_pending:
+                self.print_page.title.setText("Готовлю план печати…")
+                self.print_page.text.setText("Первую страницу уже можно посмотреть на шаге «Вид».")
             self.print_sub.setText("")
             return
         self.print_page.set_plan(self.print_steps(None, r), False, self._plan_subtitle(r))
@@ -2551,12 +2626,28 @@ class MainWindow(QMainWindow):
 
     def print_steps(self, printer: QPrinter | None, r: sv.Rendered) -> list[PrintStep]:
         """Шаги печати с картинками. Без принтера — только план, без действий."""
-        def small(im) -> QImage:  # для анимации и плана хватит маленькой копии
+        preview = getattr(self, "last_rendered", None)
+        thumbnails = {}
+        if printer is not None and preview and preview.labels == r.labels and len(preview.images) == len(r.images):
+            thumbnails = {id(side): thumb for side, thumb in zip(r.images, preview.images)}
+
+        def small(im) -> QImage | None:
+            if isinstance(im, sv.PrintImage):
+                if im.ready is not None:
+                    copy = im.ready.resize((700, round(700 * im.ready.height / im.ready.width)))
+                    return to_qimage(copy)
+                im = thumbnails.get(id(im))
+                if im is None:
+                    return None
             q = im if isinstance(im, QImage) else to_qimage(im)
             return q.scaledToWidth(min(q.width(), 700), Qt.SmoothTransformation)
 
         def job(images):
-            return None if printer is None else (lambda: self._paint_images(printer, images, r.dpi))
+            if printer is None:
+                return None
+            if isinstance(images[0], sv.PrintImage):
+                return lambda: self._stream_print(printer, images, r.dpi)
+            return lambda: self._paint_images(printer, images, r.dpi)
 
         if not r.is_spread:
             n = len(r.images)
@@ -2682,6 +2773,60 @@ class MainWindow(QMainWindow):
             self.text_edit.setFocus()
         elif k == 2:
             self._update_plan()
+
+    def _stream_print(self, printer, images, dpi):
+        """Один проход — одно задание. Рисуем следующую сторону, пока Qt отправляет текущую."""
+        painter = QPainter()
+        factor = printer.resolution() / dpi
+        token = self.work_progress.begin("Отправляю на принтер")
+        self._sending_pages = painter
+        self.setEnabled(False)
+
+        def finish(error=""):
+            if self._sending_pages is not painter:
+                return
+            self._sending_pages = None
+            self.work_progress.finish(token)
+            if painter.isActive():
+                if error:
+                    printer.abort()
+                if not painter.end() or printer.printerState() in (QPrinter.Error, QPrinter.Aborted):
+                    error = error or "Принтер прервал задание."
+            self.setEnabled(True)
+            if error:
+                QMessageBox.warning(self, APP_NAME, error + " Проверьте очередь и отпечатанные листки перед повтором.")
+            self.print_page.print_result(not error)
+
+        def render(index):
+            with images[index].take() as image:
+                return to_qimage(image)
+
+        def send(index, image):
+            if self._sending_pages is not painter:
+                return
+            try:
+                if index == 0:
+                    if not painter.begin(printer):
+                        finish("Не удалось начать печать.")
+                        return
+                    painter.setRenderHint(QPainter.LosslessImageRendering, True)
+                elif not printer.newPage():
+                    finish("Не удалось подать следующую страницу.")
+                    return
+                self.work_progress.update_count(token, index + 1, len(images))
+                self.print_page.next_btn.setText(f"Отправляю {index + 1} из {len(images)}")
+                if index + 1 < len(images):
+                    queue(index + 1)
+                painter.drawImage(QRectF(0, 0, image.width() * factor, image.height() * factor), image)
+                if index + 1 == len(images):
+                    finish()
+            except Exception as error:
+                finish(str(error))
+
+        def queue(index):
+            self._start(Task(render, index, on_done=lambda image: send(index, image), on_fail=finish))
+
+        queue(0)
 
     def _paint_images(self, printer: QPrinter, images, dpi) -> bool:
         painter = QPainter()
@@ -2877,11 +3022,14 @@ class MainWindow(QMainWindow):
 
     def _run(self, fn, args: tuple, on_done, message: str):
         """Долгое действие с блокировкой окна и сообщением в строке состояния."""
-        self.statusBar().showMessage(message)
+        token = self.work_progress.begin(message, show_count=fn is not sv.scan_import)
+        if fn in (sv.scan_import, sv.finish_import, sv.export_pdf):
+            fn = partial(fn, progress=lambda n, total: self.work_progress.changed.emit(token, n, total))
         self.setEnabled(False)
         QApplication.setOverrideCursor(Qt.WaitCursor)
 
         def finish():
+            self.work_progress.finish(token)
             QApplication.restoreOverrideCursor()
             self.setEnabled(True)
             self.statusBar().clearMessage()
@@ -2920,8 +3068,8 @@ def apply_light_theme(app: QApplication):
     app.setPalette(app.style().standardPalette())
 
 
-def main(argv: list[str] | None = None) -> int:
-    app = QApplication(sys.argv if argv is None else argv)
+def main(argv: list[str] | None = None, splash=None) -> int:
+    app = QApplication.instance() or QApplication(sys.argv if argv is None else argv)
     app.setApplicationName(APP_NAME)
     app.setWindowIcon(QIcon(f"{ASSETS}/icon.png"))
     app.setStyle("Fusion")
@@ -2940,10 +3088,17 @@ def main(argv: list[str] | None = None) -> int:
     args = sys.argv if argv is None else argv
     if updates.FINISH_ARG in args:
         return _finish_update(*args[args.index(updates.FINISH_ARG) + 1:][:2])
+    if splash is None and "--new" not in args:
+        splash = InkSplash()
+        splash.show()
+        app.processEvents()
     w = MainWindow(os.environ.get("KONSPEKT_PROFILES"), blank="--new" in args)
     if w.blank:
         w.setWindowTitle(f"{APP_NAME} — новый конспект")
     w.show()
+    if splash is not None:
+        splash.timer.stop()
+        splash.close()
     if not w.blank and w.should_welcome():
         QTimer.singleShot(400, w.show_welcome)
     if not w.blank and updates.current_version():
@@ -3032,7 +3187,3 @@ def _smoke(app: QApplication) -> int:
         app.exec()
         w.close()
     return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

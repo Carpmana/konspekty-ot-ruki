@@ -5,6 +5,10 @@
 направляющие бланка почти белые.
 """
 
+import os
+from concurrent.futures import ThreadPoolExecutor
+from collections import deque
+from threading import Lock
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -67,6 +71,10 @@ class ImportReport:
 
 
 def load_images(path: str | Path) -> list[np.ndarray]:
+    return [image for image, _ in _iter_images(path)]
+
+
+def _iter_images(path):
     """Возвращает страницы файла как RGB-массивы.
 
     Скан в PDF обычно — одна картинка на страницу. Её берём в родном
@@ -78,15 +86,14 @@ def load_images(path: str | Path) -> list[np.ndarray]:
     if path.suffix.lower() == ".pdf":
         import pymupdf
 
-        out = []
         with pymupdf.open(str(path)) as doc:
             for page in doc:
                 pix = page.get_pixmap(dpi=_pdf_dpi(page), colorspace=pymupdf.csRGB, alpha=False)
-                out.append(np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width, 3).copy())
-        return out
+                yield np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width, 3).copy(), len(doc)
+        return
     try:
         with Image.open(path) as im:
-            return [np.array(ImageOps.exif_transpose(im).convert("RGB"))]
+            yield np.array(ImageOps.exif_transpose(im).convert("RGB")), 1
     except OSError as e:
         raise ImportErrorRu(f"Не удалось открыть изображение {path.name}: {e}") from e
 
@@ -409,44 +416,84 @@ def tight_box(alpha: np.ndarray, pad: int = 3) -> tuple[int, int, int, int]:
     return x0, y0, x1, y1
 
 
-def import_files(paths: list[str | Path]) -> ImportReport:
+def _extract_page(img, name, pages, advance):
+    report = ImportReport()
+    hit = find_page(img)
+    if hit is None:
+        report.files_without_markers.append(name)
+        return report
+    page, H = hit
+    flat = warp_to_template(img, H)
+    if page == CUSTOM_PAGE:
+        symbols = decode_custom(flat)
+        if not symbols:
+            report.files_without_markers.append(name)
+            return report
+        ts, cells, n_pages = CUSTOM_SET, custom_cells(symbols), 1
+    elif page in pages:
+        ts, cells, n_pages = pages[page]
+    else:
+        report.files_without_markers.append(name)
+        return report
+    report.pages_found.append(page)
+    template_rgb = np.array(render_page(cells, page, n_pages, ts))
+    offsets = cell_offsets(flat, cells, template_rgb)
+    for index, (cell, off) in enumerate(zip(cells, offsets)):
+        if index % 8 == 0:
+            advance(index / len(cells))
+        baseline = mm_to_px(cell.y + BASELINE_FROM_TOP_MM, DPI) + off[1] - cell_rect(cell, off)[1]
+        crop = crop_cell_hd(img, H, cell, off)
+        guides = (baseline * HD, (baseline - mm_to_px(XHEIGHT_GUIDE_MM, DPI)) * HD)
+        alpha_hd = extract_ink(crop, guides, cell.request.text, HD)
+        if alpha_hd is None:
+            report.empty_cells += 1
+            continue
+        alpha = downsample(alpha_hd)
+        clipped = touches_edge(alpha)
+        x0, y0, x1, y1 = tight_box(alpha)
+        report.samples.append(ExtractedSample(
+            cell, alpha[y0:y1, x0:x1].copy(), baseline - y0, name, clipped,
+            alpha_hd[HD * y0:HD * y1, HD * x0:HD * x1].copy()))
+    return report
+
+
+def import_files(paths: list[str | Path], progress=None) -> ImportReport:
+    """Декодируем PDF последовательно, обрабатываем листы параллельно в порядке ввода."""
     pages = all_pages()
     report = ImportReport()
-    for path in paths:
-        for idx, img in enumerate(load_images(path)):
-            name = f"{Path(path).name}#{idx + 1}"
-            hit = find_page(img)
-            if hit is None:
-                report.files_without_markers.append(name)
-                continue
-            page, H = hit
-            flat = warp_to_template(img, H)
-            if page == CUSTOM_PAGE:
-                symbols = decode_custom(flat)
-                if not symbols:
-                    report.files_without_markers.append(name)
-                    continue
-                ts, cells, n_pages = CUSTOM_SET, custom_cells(symbols), 1
-            elif page in pages:
-                ts, cells, n_pages = pages[page]
-            else:
-                report.files_without_markers.append(name)
-                continue
-            report.pages_found.append(page)
-            template_rgb = np.array(render_page(cells, page, n_pages, ts))
-            offsets = cell_offsets(flat, cells, template_rgb)
-            for cell, off in zip(cells, offsets):
-                baseline = mm_to_px(cell.y + BASELINE_FROM_TOP_MM, DPI) + off[1] - cell_rect(cell, off)[1]
-                crop = crop_cell_hd(img, H, cell, off)
-                guides = (baseline * HD, (baseline - mm_to_px(XHEIGHT_GUIDE_MM, DPI)) * HD)
-                alpha_hd = extract_ink(crop, guides, cell.request.text, HD)
-                if alpha_hd is None:
-                    report.empty_cells += 1
-                    continue
-                alpha = downsample(alpha_hd)
-                clipped = touches_edge(alpha)
-                x0, y0, x1, y1 = tight_box(alpha)
-                report.samples.append(ExtractedSample(
-                    cell, alpha[y0:y1, x0:x1].copy(), baseline - y0, name, clipped,
-                    alpha_hd[HD * y0:HD * y1, HD * x0:HD * x1].copy()))
+    pending = deque()
+    lock = Lock()
+    fractions = [0.] * len(paths)
+
+    def process(image, name, file_index, count):
+        previous = 0.
+
+        def advance(fraction):
+            nonlocal previous
+            if progress:
+                with lock:
+                    fractions[file_index] += (fraction - previous) / count
+                    previous = fraction
+                    progress(int(sum(fractions) * 1000 / len(paths)), 1000)
+        result = _extract_page(image, name, pages, advance)
+        advance(1.)
+        return result
+
+    def collect():
+        page = pending.popleft().result()
+        report.pages_found.extend(page.pages_found)
+        report.files_without_markers.extend(page.files_without_markers)
+        report.samples.extend(page.samples)
+        report.empty_cells += page.empty_cells
+
+    workers = min(3, os.cpu_count() or 1)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for file_index, path in enumerate(paths):
+            for idx, (img, count) in enumerate(_iter_images(path)):
+                if len(pending) >= workers:
+                    collect()
+                name = f"{Path(path).name}#{idx + 1}"
+                pending.append(pool.submit(process, img, name, file_index, count))
+        while pending:
+            collect()
     return report

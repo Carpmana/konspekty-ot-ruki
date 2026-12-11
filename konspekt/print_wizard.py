@@ -29,7 +29,7 @@ class PrintStep:
     scene: str  # insert | print | flip | fold | done
     image: QImage | None = None  # что печатается или уже напечатано на листке
     button: str = "Дальше"
-    action: Callable[[], bool] | None = None  # печать; False — остаться на шаге
+    action: Callable[[], bool | None] | None = None  # печать; False — остаться на шаге
     spread: bool = True  # двойной листок (иначе одна страница)
     mini: QImage | None = None  # миниатюра того, что напечатается на этом шаге (для плана)
     stack: bool = False
@@ -538,6 +538,10 @@ class PrintPage(QWidget):
             QMessageBox.warning(self, "Печать", f"Сбой при отправке задания. Проверьте очередь принтера перед повтором.\n{error}")
         finally:
             QApplication.restoreOverrideCursor()
+        if ok is not None:
+            self.print_result(ok)
+
+    def print_result(self, ok: bool) -> None:
         if not ok:
             self.next_btn.setEnabled(True)
             self.back_btn.setEnabled(True)

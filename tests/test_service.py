@@ -395,9 +395,9 @@ def test_measured_a4_spread_preserves_all_ink(profile, monkeypatch, flip, dx, fo
     counts = []
     compose = sv.to_spreads
 
-    def capture(rendered, *args):
+    def capture(rendered, *args, **kwargs):
         counts.extend(np.count_nonzero(np.asarray(im)[:, :, 0] < 128) for im in rendered.images)
-        return compose(rendered, *args)
+        return compose(rendered, *args, **kwargs)
 
     monkeypatch.setattr(sv, "to_spreads", capture)
     rendered = sv.render_text(("Геология изучает строение Земли. " * 7 + "\n") * 12,
@@ -430,3 +430,19 @@ def test_centered_a4_origin_uses_sheet_width():
     assert right_edge <= 297 - 7
     opts.a4_centered = False
     assert opts.a4_origin_x_mm == 0
+
+
+def test_print_reuses_only_matching_layout(profile, monkeypatch):
+    from unittest.mock import Mock
+
+    options = sv.Options(page="notebook", spread=True, real_paper=True)
+    preview = sv.render_text(TEXT, profile, options, 55, cancelled=lambda: False)
+    typeset = Mock(wraps=sv.lay.typeset)
+    monkeypatch.setattr(sv.lay, "typeset", typeset)
+    monkeypatch.setattr(sv, "PRINT_DPI", 72)
+    sv.prepare_print(TEXT, profile, options, preview=preview)
+    typeset.assert_not_called()
+    sv.prepare_print(TEXT + " ещё", profile, options, preview=preview)
+    options.printer_margins_mm = (18, 12, 18, 12)
+    sv.prepare_print(TEXT, profile, options, preview=preview)
+    assert typeset.call_count == 2

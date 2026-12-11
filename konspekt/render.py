@@ -25,6 +25,8 @@ WHITE = np.array([255, 255, 255], np.float32)
 def _paper(s: Settings, rng: np.random.Generator) -> np.ndarray:
     W, H = s.page_mm
     w, h = int(round(mm_to_px(W, s.dpi))), int(round(mm_to_px(H, s.dpi)))
+    if s.solid_print and s.paper == "blank":
+        return np.full((h, w, 3), 255, np.uint8)
     page = np.empty((h, w, 3), np.float32)
     page[:] = WHITE if s.solid_print else PAPER_COLOR
     if s.paper_texture and not s.solid_print:
@@ -228,9 +230,11 @@ def render_page(page: Page, profile: Profile, s: Settings, index: int = 0) -> Im
             _draw_connector(canvas, c, s, base_ink)
         for ln in page.lines:
             _draw_line(canvas, ln, s, base_ink)
-        for g in page.glyphs:
-            ink = np.clip(base_ink + rng.normal(0, 4, 3), 0, 255).astype(np.float32)
+        inks = np.clip(base_ink + rng.normal(0, 4, (len(page.glyphs), 3)), 0, 255).astype(np.float32)
+        for g, ink in zip(page.glyphs, inks):
             _draw_glyph(canvas, g, profile, s, ink)
+    if canvas.dtype == np.uint8:
+        return Image.fromarray(canvas, "RGB")
     np.clip(canvas, 0, 255, out=canvas)  # на месте: при печати страница большая
     return Image.fromarray(canvas.astype(np.uint8), "RGB")
 
