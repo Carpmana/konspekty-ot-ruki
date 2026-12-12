@@ -2435,7 +2435,11 @@ class MainWindow(QMainWindow):
         gen = self._generation
         token = self.work_progress.begin("Готовлю страницы") if self.isEnabled() else -1
         self._preview_progress = token
-        render = partial(sv.render_text, progress=lambda n, total: self.work_progress.changed.emit(token, n, total))
+        def report_progress(done, total):
+            if gen == self._generation and token >= 0:
+                self.work_progress.changed.emit(token, done, total)
+
+        render = partial(sv.render_text, progress=report_progress)
         def show_first(image, count):
             if gen == self._generation:
                 self.first_page_ready.emit(gen, to_qimage(image), count)
@@ -3095,16 +3099,23 @@ def main(argv: list[str] | None = None, splash=None) -> int:
     w = MainWindow(os.environ.get("KONSPEKT_PROFILES"), blank="--new" in args)
     if w.blank:
         w.setWindowTitle(f"{APP_NAME} — новый конспект")
-    w.show()
+    def show_workspace():
+        w.show()
+        if splash is not None:
+            splash.timer.stop()
+            splash.close()
+        if not w.blank and w.should_welcome():
+            QTimer.singleShot(400, w.show_welcome)
+        if not w.blank and updates.current_version():
+            QTimer.singleShot(0, updates.cleanup_leftovers)
+            QTimer.singleShot(800, w.check_update_result)
+            QTimer.singleShot(1500, w.check_updates)
+
     if splash is not None:
-        splash.timer.stop()
-        splash.close()
-    if not w.blank and w.should_welcome():
-        QTimer.singleShot(400, w.show_welcome)
-    if not w.blank and updates.current_version():
-        updates.cleanup_leftovers()
-        QTimer.singleShot(800, w.check_update_result)
-        QTimer.singleShot(1500, w.check_updates)
+        remaining_ms = int(1000 * (splash.reveal_seconds - (time.monotonic() - splash.start)))
+        QTimer.singleShot(max(0, remaining_ms), show_workspace)
+    else:
+        show_workspace()
     return app.exec()
 
 
